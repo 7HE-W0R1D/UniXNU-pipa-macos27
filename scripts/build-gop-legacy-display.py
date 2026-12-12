@@ -174,7 +174,9 @@ if not _have_full_inputs:
             for eid in ('com.apple.iokit.IOAVFamily','com.apple.iokit.IOSurface'):
                 require(km_ents[eid][0]-kc_ents[eid][0]==slide,f'26C5035r slide mismatch for {eid}')
         else:
-            slide=0x000000f000000000
+            # 26C5035r kernelcache __TEXT 0xfffffe0007004000 -> link 0xfffffff007004000; matches UniXNU
+            # scripts/data/ioaccelerator-base-abi-26C5035r.json collection_slide (was 0xf000000000).
+            slide=0x000001f000000000
         mfg_syms=_entry_syms(FAMILY)
         ioav_syms=_entry_syms('com.apple.iokit.IOAVFamily')
         surf_syms=_entry_syms('com.apple.iokit.IOSurface')
