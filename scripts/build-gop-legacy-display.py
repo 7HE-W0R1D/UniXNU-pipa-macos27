@@ -1512,6 +1512,23 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
             )
             _cc(bfw_c,bfw_o);objs.append(bfw_o)
         print(f'PASS: 26C5035r QCA6390 BT firmware ({_bt_rampatch_p.name} {_bt_rampatch_p.stat().st_size} B + {_bt_nvm_p.name} {_bt_nvm_p.stat().st_size} B) staged')
+    if _use_macos27_display:
+        # /dev/cu.BLTH for bluetoothd (QcaBluetooth's serial front end), compiled as a BSD kernel source.
+        tty_rec=json.loads((ROOT/'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_exec.o.json').read_text().strip().rstrip(','))
+        for bsd_name in ('PipaBluetoothTty',):
+            tty_src=ROOT/'kits/pipa'/f'{bsd_name}.c';tty_o=fp_dir/f'{bsd_name}.o';tty_cmd=[];ta=tty_rec['arguments'];ti=0
+            while ti<len(ta):
+                v=ta[ti]
+                if v==tty_rec['file']:tty_cmd.append(str(tty_src))
+                elif v in ('-o','-MF','-MT','-MJ'):
+                    if v=='-o':tty_cmd+=['-o',str(tty_o)]
+                    ti+=1
+                elif v=='-Xclang' and ti+1<len(ta) and ta[ti+1].startswith('-W'):ti+=1
+                elif not v.startswith('-W') and v not in ('-MD','-MP'):tty_cmd.append(v)
+                ti+=1
+            run(tty_cmd+['-Wall','-Werror','-Wno-unused-parameter','-I',str(ROOT/'kits/pipa')],cwd=tty_rec['directory'])
+            objs.append(tty_o);src_hashes[str(tty_src.relative_to(ROOT))]=sha(tty_src)
+        print('PASS: PipaBluetoothTty (/dev/cu.BLTH) staged')
     if not _use_macos27_display:
         stub_cpp=fp_dir/'FirstPassLegacyDisplayStub.cpp'
         stub_cpp.write_text(
