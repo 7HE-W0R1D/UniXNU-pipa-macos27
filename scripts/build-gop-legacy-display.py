@@ -699,6 +699,9 @@ public:
                     require(si!=362,f'Pure virtual slot 362 left unbound: {nm}')
                     ebind[nm]=eslot_vas[si]
             eundef={nm for nm,_,k in esyms if k==1 and ('20IOEthernetController' in nm or '19IONetworkController' in nm or '18IONetworkInterface' in nm)}
+            # Newer clang (Xcode 26) also references a signed-pointer form `<symbol>.ptrauth` of each method whose address is taken;
+            # those are satisfied once the plain symbol is bound, so they are not family symbols of their own.
+            eundef={nm for nm in eundef if not (nm.endswith('.ptrauth') and nm[:-len('.ptrauth')] in ebind)}
             require(not (eundef-set(ebind)),f'Unbound IOEthernetController symbols: {sorted(eundef-set(ebind))}')
             edata={'__ZN20IOEthernetController10gMetaClassE','__ZTV20IOEthernetController'}
             etxt,eaddr='.text\n.p2align 2\n',''
