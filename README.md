@@ -168,6 +168,8 @@ gh workflow run macos-build.yml -R DevEslam1/UniXNU-pipa-macos27 \
 ./unixnu build kernel payload -D ../../unixnu-pipa-macos27 --os macos-27
 ./unixnu build userdata -D ../../unixnu-pipa-macos27 --os macos-27 --dry-run
 ./unixnu bootimg -D ../../unixnu-pipa-macos27 --uefi ../uefi-pipa --dtb ../uefi-pipa/Resources/DTBs/pipa.dtb --os macos-27
+
+To keep macOS on the tablet without a computer (flash the boot image to `boot_b`), see [docs/INSTALL-PERSISTENT.md](docs/INSTALL-PERSISTENT.md).
 ```
 
 ---
