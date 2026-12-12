@@ -1,0 +1,4 @@
+$ cc -std=c11 -Wall -Wextra -Werror -Ipackage package/AudioTests.c -o /tmp/pipa-AudioTests && /tmp/pipa-AudioTests
+# revision b3e1d25e8a2ec475a9654d1077efe977e5af8733, host macOS 26.7.1, Apple clang version 21.0.0 (clang-2100.1.1.101)
+PASS: pipa audio board (i2c1/i2c3 quad AW88261, TDM GPIO137 func3, LPASS/ADSP, ACF CRC-8, 48dB HAL & silence guard)
+exit=0

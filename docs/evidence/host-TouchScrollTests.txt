@@ -1,0 +1,4 @@
+$ cc -std=c11 -Wall -Wextra -Werror -Ipackage package/TouchScrollTests.c -o /tmp/pipa-TouchScrollTests && /tmp/pipa-TouchScrollTests
+# revision b3e1d25e8a2ec475a9654d1077efe977e5af8733, host macOS 26.7.1, Apple clang version 21.0.0 (clang-2100.1.1.101)
+TouchScroll: PASS
+exit=0

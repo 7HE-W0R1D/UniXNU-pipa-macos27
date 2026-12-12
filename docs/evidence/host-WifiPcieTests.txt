@@ -1,0 +1,4 @@
+$ cc -std=c11 -Wall -Wextra -Werror -Ipackage package/WifiPcieTests.c -o /tmp/pipa-WifiPcieTests && /tmp/pipa-WifiPcieTests
+# revision b3e1d25e8a2ec475a9654d1077efe977e5af8733, host macOS 26.7.1, Apple clang version 21.0.0 (clang-2100.1.1.101)
+PASS: pipa Wi-Fi PCIe0 (TLMM, GCC RCG, QMP PHY, CRC-8 BDF->SID, iATU, QCA6390 BAR/MSI, SMMU bypass, Darwin WLAN/IONetworkStack)
+exit=0
