@@ -89,13 +89,13 @@ if not _have_full_inputs:
     fp_dir=OUT/'first-pass';fp_dir.mkdir(exist_ok=True)
     objs=[]
     src_hashes={}
-    for name in ('PipaWifiPcie','PipaBacklight','PipaBluetooth','PipaAudio','PipaWcd9380',
+    for name in ('PipaWifiPcie','PipaBacklight','PipaBluetooth','PipaAudio','PipaAdsp','PipaApr','PipaSound','PipaWcd9380',
                  'PipaSensorsSleep','PipaVenus','PipaSwPacPatcher','PipaSwPac','PipaCamera',
                  'PipaHakiosMetalBridge'):
         src=ROOT/'kits/pipa'/f'{name}.cpp'
         o=fp_dir/f'{name}.o';_cxx(src,o);objs.append(o)
         src_hashes[str(src.relative_to(ROOT))]=sha(src)
-    for name in ('NativeBattery','PipaUsbHost','PipaThermal','PipaUsbC','PipaFastCharge',
+    for name in ('PipaSoundService','NativeBattery','PipaUsbHost','PipaThermal','PipaUsbC','PipaFastCharge',
                  'PipaDisplay','PipaDisplayPort'):
         src=ROOT/'kits/pipa'/f'{name}.cpp'
         o=fp_dir/f'{name}.o';lo=fp_dir/f'{name}.late.o'
@@ -1418,6 +1418,14 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
             'W volatile int native_buttons_error = 0;\n'
             'W volatile uint32_t native_buttons_mask = 0;\n'
         )
+    # The stock AW88261 tuning (vendor/firmware/aw882xx_acf.bin of the owner's ROM, never in git); without it PipaAudio.cpp uses a few defaults.
+    _acf=Path(os.environ.get('PIPA_AUDIO_ACF') or ROOT/'.cache/firmware/audio/aw882xx_acf.bin')
+    _acf_blob=_acf.read_bytes() if _acf.is_file() else b''
+    if _acf_blob and hashlib.sha256(_acf_blob).hexdigest()!='febde0109888bd6fc66823e731001761956f03832162dc0c407ba28131e7fac3':
+        raise SystemExit(f'{_acf} is not the stock pipa amplifier tuning')
+    print(f'amplifier tuning: {len(_acf_blob)} B')
+    _acf_lines=(f'W const uint8_t pipa_audio_acf_fw[{max(1,len(_acf_blob))}] = {{{",".join(map(str,_acf_blob)) or "0"}}};\n'
+                f'W const uint32_t pipa_audio_acf_size = {len(_acf_blob)};\n')
     weak_lines.append(
         'W char native_kbd_rows[4][120];\n'
         'W char native_pen_rows[4][120];\n'
@@ -1437,8 +1445,7 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
         '    native_gpu_addon3_stage = 0, native_gpu_addon3_status = 0;\n'
         'W const uint8_t native_venus_firmware[1] = {0};\n'
         'W const uint32_t native_venus_firmware_size = 0;\n'
-        'W const uint8_t pipa_audio_acf_fw[1] = {0};\n'
-        'W const uint32_t pipa_audio_acf_size = 0;\n'
+        + _acf_lines
         + ('' if (_use_macos27_display and _bt_rampatch_p and _bt_nvm_p) else
            'W const uint8_t pipa_bt_nvm_fw[1] = {0};\n'
            'W const uint32_t pipa_bt_nvm_size = 0;\n'
@@ -1556,6 +1563,23 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
             )
             _cc(bfw_c,bfw_o);objs.append(bfw_o)
         print(f'PASS: 26C5035r QCA6390 BT firmware ({_bt_rampatch_p.name} {_bt_rampatch_p.stat().st_size} B + {_bt_nvm_p.name} {_bt_nvm_p.stat().st_size} B) staged')
+    if _use_macos27_display:
+        # The audio DSP's protocol code (PipaAdsp.cpp, from UniXNU-sheng) and the APR sysctls, compiled as BSD kernel sources.
+        tty_rec=json.loads((ROOT/'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_exec.o.json').read_text().strip().rstrip(','))
+        for bsd_name in ('PipaAdspFirmware','PipaAprSysctl','QcomGlink','QcomMdt','QcomQmp','QcomRpmh','QcomSmem','QcomSmp2p','FatVolume'):
+            tty_src=ROOT/'kits/pipa'/f'{bsd_name}.c';tty_o=fp_dir/f'{bsd_name}.o';tty_cmd=[];ta=tty_rec['arguments'];ti=0
+            while ti<len(ta):
+                v=ta[ti]
+                if v==tty_rec['file']:tty_cmd.append(str(tty_src))
+                elif v in ('-o','-MF','-MT','-MJ'):
+                    if v=='-o':tty_cmd+=['-o',str(tty_o)]
+                    ti+=1
+                elif v=='-Xclang' and ti+1<len(ta) and ta[ti+1].startswith('-W'):ti+=1
+                elif not v.startswith('-W') and v not in ('-MD','-MP'):tty_cmd.append(v)
+                ti+=1
+            run(tty_cmd+['-Wall','-Werror','-Wno-unused-parameter','-I',str(ROOT/'kits/pipa')],cwd=tty_rec['directory'])
+            objs.append(tty_o);src_hashes[str(tty_src.relative_to(ROOT))]=sha(tty_src)
+        print('PASS: audio DSP protocol code staged')
     if not _use_macos27_display:
         stub_cpp=fp_dir/'FirstPassLegacyDisplayStub.cpp'
         stub_cpp.write_text(
