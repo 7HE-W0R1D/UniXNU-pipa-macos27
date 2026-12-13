@@ -174,7 +174,9 @@ if not _have_full_inputs:
             for eid in ('com.apple.iokit.IOAVFamily','com.apple.iokit.IOSurface'):
                 require(km_ents[eid][0]-kc_ents[eid][0]==slide,f'26C5035r slide mismatch for {eid}')
         else:
-            slide=0x000000f000000000
+            # 26C5035r kernelcache __TEXT 0xfffffe0007004000 -> link 0xfffffff007004000; matches UniXNU
+            # scripts/data/ioaccelerator-base-abi-26C5035r.json collection_slide (was 0xf000000000).
+            slide=0x000001f000000000
         mfg_syms=_entry_syms(FAMILY)
         ioav_syms=_entry_syms('com.apple.iokit.IOAVFamily')
         surf_syms=_entry_syms('com.apple.iokit.IOSurface')
@@ -699,6 +701,9 @@ public:
                     require(si!=362,f'Pure virtual slot 362 left unbound: {nm}')
                     ebind[nm]=eslot_vas[si]
             eundef={nm for nm,_,k in esyms if k==1 and ('20IOEthernetController' in nm or '19IONetworkController' in nm or '18IONetworkInterface' in nm)}
+            # Newer clang (Xcode 26) also references a signed-pointer form `<symbol>.ptrauth` of each method whose address is taken;
+            # those are satisfied once the plain symbol is bound, so they are not family symbols of their own.
+            eundef={nm for nm in eundef if not (nm.endswith('.ptrauth') and nm[:-len('.ptrauth')] in ebind)}
             require(not (eundef-set(ebind)),f'Unbound IOEthernetController symbols: {sorted(eundef-set(ebind))}')
             edata={'__ZN20IOEthernetController10gMetaClassE','__ZTV20IOEthernetController'}
             etxt,eaddr='.text\n.p2align 2\n',''
