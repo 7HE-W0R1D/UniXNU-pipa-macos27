@@ -28,6 +28,34 @@ Multi-OS **UniXNU** device repository (Format 2) for the **Xiaomi Pad 6 (`pipa`,
 
 ---
 
+## Feature matrix (native macOS on our tablet, 2026-12-09)
+
+Copied from the private `macOS-pipa` hardware-testing workspace (see [`porting.toml`](porting.toml) for this repository's record):
+
+✅ works · 🟡 partial · ❌ not working · ⬜ not tested yet
+
+| Feature | State | What we observed | Evidence |
+| --- | --- | --- | --- |
+| Boot to macOS (XNU, IOKit, APFS root, launchd) | ✅ | Kernel, drivers, root and Data mounts, launchd and early userspace, from RAM boots | physically booted |
+| Display (1800×2880 panel) | ✅ | Framebuffer scanout through boot and at the lock screen | physically booted |
+| GPU (Adreno 650, Turnip/Metal addon) | 🟡 | WindowServer gets a Metal device and draws the lock screen (152/152 submissions); about 10 fps | physically booted |
+| Lock screen | ✅ | Reached repeatedly, about 5:15–6:05 after upload | physically booted, owner observed |
+| Sign-in and desktop | ✅ | Auto-login signs in `admin` and the desktop appears (Finder, Dock, menu bar). Very slow (load about 550); System Settings does not open yet | physically booted, owner-observed |
+| Touch screen | ✅ | Fingers work as a native touch screen in macOS 27 (perf30). Reporting the pen as a stylus is built, not booted | owner observed |
+| Backlight | ✅ | KTZ8866 answers; brightness self-test 1009 → 504 → 1009 readback passes. Nothing in macOS calls it yet | device-measured |
+| **Wi-Fi (QCA6390)** | ✅ | macOS sees and controls it as a normal Wi-Fi interface: joins by itself after boot, power off/on and rejoin in about 10 s, stable address, WPA2/WPA3, 720 Mbit/s link, about 50 Mbit/s over ssh. A network was also joined by hand in System Settings. The automatic join still uses a test-only `join.txt` | device-measured, owner-reported |
+| Bluetooth (QCA6390) | 🟡 | Controller On after boot under macOS's own `bluetoothd` (patched copy, test images only); scanning finds nearby devices. Pairing with a phone and a headset works and the headset plays, but it crackles (perf49). Pairings do not survive a restart | physically booted, device-measured |
+| Speakers (4× AW88261) | 🟡 | macOS's own sounds play through the speakers, switched on automatically at -30 dB (perf49), and the owner has heard them. One of the four amplifiers (`sr`) does not drive its speaker yet | physically booted, device-measured |
+| Magnetic keyboard | ⬜ | HID publication seen in the log; no keypress verified | device log |
+| USB host / USB-C | 🟡 | xHCI starts; the USB data path is not verified | device log |
+| Video decode (Venus) | ❌ | Not connected (firmware validated on the host only) | host-verified |
+| Pen | 🟡 | Scrolls, clicks and drags as a pointer; dragging a window needs a short hold | owner observed |
+| Sensors, cameras, DisplayPort | ⬜ | Board fixtures pass on the host; not brought up on the device | host fixtures |
+| Battery, charging, thermal, sleep | 🟡 | Charges at about +1.9 A from the Mac with a 3,000 mA limit at 5 V; the limit dropped to 500 mA once and recovered. Longer runs and sleep untested | device-measured |
+| Performance | 🟡 | Much improved on 2026-12-10: with the Tier 2 PAC rewrite fixed and extended to the whole shared cache, load average about 1–2 on the idle desktop at 12–16 min (was about 320), PAC traps 0.39 M/s (was about 9 M/s), 17–26 fps display pacing; main executables still trap | device-measured |
+
+---
+
 ## 3-Tier Software PAC + ARMv8.3+ Layer (`HAS_SW_PAC` for SM8250 ARMv8.2-A)
 
 Qualcomm SM8250 (Kryo 585: 4× Cortex-A55 + 4× Cortex-A77) implements **ARMv8.2-A** and lacks hardware `FEAT_PAuth` (`ID_AA64ISAR1_EL1.{APA,API,GPA,GPI} == 0`). Because iPadOS 26/27 and macOS 27 ship `arm64e` kernel/userspace binaries containing non-HINT ARMv8.3+ instructions (`PAC*`/`AUT*`/`XPAC*`/`PACGA`/`BRAA*`/`BLRAA*`/`RETAA/B`/`ERETAA/B`/`LDRAA/B`/`FJCVTZS`) and PAC key system registers (`AP*Key*_EL1`), all three `xnu-12377` defconfigs enable `CONFIG_XNU_SW_PAC=y` (`HAS_SW_PAC`) backed by three cooperating tiers:
