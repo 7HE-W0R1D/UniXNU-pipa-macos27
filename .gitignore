@@ -64,3 +64,6 @@ package/*Tests
 *.pem
 *.key
 *.p12
+
+# Register lists generated from the stock ROM (vendor data; package/PipaCamera.cpp builds without them)
+/package/CameraSensorTables.h

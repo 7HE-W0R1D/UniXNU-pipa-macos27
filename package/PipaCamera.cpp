@@ -12,9 +12,12 @@
 //   0  disabled (default)
 //   1  read-only snapshot of GCC camera clocks, camcc GDSCs/RCGs/CBCRs, TLMM camera pins, and (only if
 //      TITAN_TOP_GDSC PWR_ON & GCC_CAMERA_AHB active) cci0/cci1 HW_VERSION
-//   2  enable GCC camera clocks + TITAN_TOP_GDSC + CAMCC AHB/AXI/CCI/MCLK clocks (19.2 MHz TCXO),
-//      configure TLMM CCI/MCLK/AVDD/reset pins, reset & initialize cci0/cci1, probe OV13B10 (0x560d42)
-//      and HI846 (0x0846) chip IDs over CCI I2C
+//   2  CameraProbe.h: clocks, supplies and pins on, read the OV13B10 (0x560d42) and HI846 (0x0846) chip IDs, sensors off again.
+//      Also at run time, without the boot argument: sysctl kern.pipa_camera=2 (3: and scan both buses)
+//      Run time only (CameraCapture.h, one raw frame into pil_cdsp_region): 4 rear 2104x1560, 5 front 3264x2448, 6 and 7 the same with the
+//      sensor's colour bars, 8 the CSID's own pattern generator (no sensor), 9 rear 4208x3120, 10 and 11 as 4 and 9 with the rear lens focused,
+//      20 and 21: continuous frames, rear 2104x1560 (focused once) and front 1920x1080; 22 stops; kern.pipa_camera_live reads them (PipaCameraLive.h).
+//      12 as 10 with the lens motor's register protocol (the stock module's; pipa's motor does not move with it, cam3 2026-12-15). Read the frame with kern.pipa_camera_frame.
 //   3  enable IFE_0_GDSC / IFE_1_GDSC + CSIPHY/CSID/VFE clocks, read CSIPHY1/CSIPHY4 3PH HW revision &
 //      program verified SM8250 D-PHY lane tables + settle counts, reset & configure CSID0/CSID2 Gen2 RDI0
 //      (RAW10 DT=0x2b) and VFE0/VFE_LITE0 Bus WM DMA, and dry-run validate apps SMMU IFE stream IDs
@@ -28,13 +31,18 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include <pexpert/pexpert.h>
 #include "CameraBoard.h"
+#include "CameraProbe.h"
+#include "CameraCapture.h"
+#include "GpuPowerBoard.h"
 #include "PipaCamera.h"
+#include "PipaCameraLive.h"
 #include "SmmuBypass.h"
 
 extern "C" {
@@ -42,6 +50,9 @@ int snprintf(char *, unsigned long, const char *, ...);
 int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 void IOSleep(unsigned milliseconds);
 void IODelay(unsigned microseconds);
+extern uint64_t vm_first_phys __attribute__((weak_import));
+extern uint64_t vm_last_phys __attribute__((weak_import));
+uint64_t ml_io_map(uint64_t phys_addr, uint64_t size);
 uint64_t mach_absolute_time(void);
 }
 
@@ -69,6 +80,7 @@ struct Region {
 struct CamState {
     Region gcc, tlmmNorth, camcc, cci0, cci1;
     Region csiphy1, csiphy4, csid0, csid2, vfe0, vfeLite0, smmu;
+    Region ifePage, refgen, frame;
     IOLock *lock = nullptr;
     uint32_t activeSensor = CAM_SENSOR_REAR_WIDE;
     bool streaming[CAM_SENSOR_COUNT] = {false, false};
@@ -86,11 +98,11 @@ struct CamState {
 CamState gCam;
 PipaCamera *gService = nullptr;
 
-bool mapRegion(uint64_t phys, uint64_t len, Region &out) {
+bool mapRegion(uint64_t phys, uint64_t len, Region &out, IOOptionBits cache = kIOMapInhibitCache) {
     if (out.va) return true;
     IODeviceMemory *mem = IODeviceMemory::withRange(phys, len);
     if (!mem) return false;
-    out.keep = OSSharedPtr<IOMemoryMap>(mem->map(kIOMapAnywhere | kIOMapInhibitCache), OSNoRetain);
+    out.keep = OSSharedPtr<IOMemoryMap>(mem->map(kIOMapAnywhere | cache), OSNoRetain);
     mem->release();
     out.va = out.keep ? static_cast<uintptr_t>(out.keep->getVirtualAddress()) : 0;
     return out.va != 0;
@@ -142,119 +154,6 @@ bool configRcgTcxo(uintptr_t camccBase, uint32_t cmdOff) {
         if ((rd32(camccBase, cmdOff) & CAMCC_RCG_CMD_UPDATE) == 0u) return true;
     }
     return false;
-}
-
-void tlmmConfigPin(uint32_t gpio, uint32_t pull, uint32_t func, uint32_t drv, int oe) {
-    wr32(gCam.tlmmNorth.va, cam_tlmm_cfg_off(gpio), cam_tlmm_pack_cfg(pull, func, drv, oe));
-}
-
-void tlmmSetOut(uint32_t gpio, int high) {
-    wr32(gCam.tlmmNorth.va, cam_tlmm_io_off(gpio), high ? CAM_TLMM_IO_OUT_BIT : 0u);
-}
-
-// ---- CCI I2C Master Engine (polled, bounded, exact match to drivers/i2c/busses/i2c-qcom-cci.c) ----
-void cciClearIrqs(uintptr_t base, uint32_t mask) {
-    wr32(base, CCI_IRQ_CLEAR_0, mask);
-    wr32(base, CCI_IRQ_GLOBAL_CLEAR_CMD, 1u);
-}
-
-bool cciResetAndInit(uintptr_t base, enum cam_cci_clk_idx clkIdx, enum cam_cci_i2c_mode mode) {
-    if (!base) return false;
-    const struct cam_cci_hw_params *hw = &cam_cci_timings[clkIdx][mode];
-    if (hw->thigh == 0u) return false;
-
-    uint32_t irqMask = CCI_IRQ_M0_RD_DONE | CCI_IRQ_M0_Q0_REPORT | CCI_IRQ_M0_Q1_REPORT
-                     | CCI_IRQ_M1_RD_DONE | CCI_IRQ_M1_Q0_REPORT | CCI_IRQ_M1_Q1_REPORT
-                     | CCI_IRQ_RST_DONE_ACK | CCI_IRQ_M0_HALT_ACK | CCI_IRQ_M1_HALT_ACK
-                     | CCI_IRQ_M0_ERROR | CCI_IRQ_M1_ERROR;
-    wr32(base, CCI_IRQ_MASK_0, irqMask);
-    cciClearIrqs(base, 0xFFFFFFFFu);
-
-    wr32(base, CCI_RESET_CMD, CCI_RESET_CMD_MASK);
-    bool rstOk = false;
-    for (uint32_t i = 0; i < kPollLimit; ++i) {
-        uint32_t st = rd32(base, CCI_IRQ_STATUS_0);
-        if (st & CCI_IRQ_RST_DONE_ACK) {
-            cciClearIrqs(base, st);
-            rstOk = true;
-            break;
-        }
-    }
-    if (!rstOk) return false;
-
-    wr32(base, CCI_IRQ_MASK_0, irqMask);
-    for (uint32_t m = 0; m < 2u; ++m) {
-        wr32(base, CCI_I2C_Mm_SCL_CTL(m),   ((uint32_t)hw->thigh << 16) | hw->tlow);
-        wr32(base, CCI_I2C_Mm_SDA_CTL_0(m), ((uint32_t)hw->tsu_sto << 16) | hw->tsu_sta);
-        wr32(base, CCI_I2C_Mm_SDA_CTL_1(m), ((uint32_t)hw->thd_dat << 16) | hw->thd_sta);
-        wr32(base, CCI_I2C_Mm_SDA_CTL_2(m), hw->tbuf);
-        wr32(base, CCI_I2C_Mm_MISC_CTL(m),
-             CCI_I2C_MISC_SCL_STRETCH_EN | ((uint32_t)hw->trdhld << 4) | hw->tsp);
-    }
-    return true;
-}
-
-int cciRunQueue(uintptr_t base, uint8_t master, uint8_t queue) {
-    uint32_t cur = rd32(base, CCI_I2C_Mm_Qn_CUR_WCNT(master, queue));
-    wr32(base, CCI_I2C_Mm_Qn_EXEC_WCNT(master, queue), cur);
-    cciClearIrqs(base, 0xFFFFFFFFu);
-    wr32(base, CCI_QUEUE_START, 1u << (master * 2u + queue));
-
-    uint32_t doneMask = (master == 0u)
-        ? (CCI_IRQ_M0_RD_DONE | CCI_IRQ_M0_Q0_REPORT | CCI_IRQ_M0_Q1_REPORT)
-        : (CCI_IRQ_M1_RD_DONE | CCI_IRQ_M1_Q0_REPORT | CCI_IRQ_M1_Q1_REPORT);
-    uint32_t errMask = (master == 0u) ? CCI_IRQ_M0_ERROR : CCI_IRQ_M1_ERROR;
-
-    for (uint32_t i = 0; i < kPollLimit; ++i) {
-        uint32_t st = rd32(base, CCI_IRQ_STATUS_0);
-        if (st & errMask) {
-            cciClearIrqs(base, st);
-            wr32(base, CCI_HALT_REQ, (master == 0u) ? CCI_HALT_REQ_M0_Q0Q1 : CCI_HALT_REQ_M1_Q0Q1);
-            IODelay(100);
-            wr32(base, CCI_RESET_CMD, (master == 0u) ? CCI_RESET_CMD_M0_MASK : CCI_RESET_CMD_M1_MASK);
-            return -5;
-        }
-        if (st & doneMask) {
-            cciClearIrqs(base, st);
-            return 0;
-        }
-    }
-    return -6;
-}
-
-int cciWrite(uintptr_t base, uint8_t master, uint8_t addr7, const uint8_t *buf, uint16_t len) {
-    uint32_t words[3] = {0, 0, 0};
-    unsigned nw = cam_cci_pack_write_words(buf, len, words, 3u);
-    if (nw == 0u) return -1;
-
-    wr32(base, CCI_I2C_Mm_Qn_LOAD_DATA(master, CCI_QUEUE_WRITE), cam_cci_pack_set_param(addr7));
-    for (unsigned w = 0u; w < nw; ++w) {
-        wr32(base, CCI_I2C_Mm_Qn_LOAD_DATA(master, CCI_QUEUE_WRITE), words[w]);
-    }
-    wr32(base, CCI_I2C_Mm_Qn_LOAD_DATA(master, CCI_QUEUE_WRITE), cam_cci_pack_report_cmd());
-    return cciRunQueue(base, master, CCI_QUEUE_WRITE);
-}
-
-int cciReadReg16(uintptr_t base, uint8_t master, uint8_t addr7, uint16_t reg16, uint8_t *out, uint16_t len) {
-    if (!base || !out || len == 0u || len > 12u) return -1;
-    uint8_t addrBytes[2] = { static_cast<uint8_t>(reg16 >> 8), static_cast<uint8_t>(reg16 & 0xFFu) };
-    int rc = cciWrite(base, master, addr7, addrBytes, 2u);
-    if (rc != 0) return rc;
-
-    wr32(base, CCI_I2C_Mm_Qn_LOAD_DATA(master, CCI_QUEUE_READ), cam_cci_pack_set_param(addr7));
-    wr32(base, CCI_I2C_Mm_Qn_LOAD_DATA(master, CCI_QUEUE_READ), cam_cci_pack_read_cmd(len));
-    rc = cciRunQueue(base, master, CCI_QUEUE_READ);
-    if (rc != 0) return rc;
-
-    uint32_t wordsRead = rd32(base, CCI_I2C_Mm_READ_BUF_LEVEL(master));
-    uint32_t wordsExp = cam_cci_read_words_expected(len);
-    if (wordsRead != wordsExp || wordsRead > 4u) return -7;
-
-    uint32_t raw[4] = {0, 0, 0, 0};
-    for (uint32_t w = 0; w < wordsRead; ++w) {
-        raw[w] = rd32(base, CCI_I2C_Mm_READ_DATA(master));
-    }
-    return (cam_cci_unpack_read_words(raw, wordsRead, out, len) == len) ? 0 : -8;
 }
 
 // ---- CSIPHY 3PH v1.0 / SM8250 v1.2.1 helpers (camss-csiphy-3ph-1-0.c) ----
@@ -397,6 +296,8 @@ int runStage1(void) {
         !mapRegion(CAM_CAMCC_PHYS, CAM_CAMCC_SIZE, gCam.camcc)) {
         return -1;
     }
+    // GCC_CAMERA_AHB clocks camcc's registers; Linux keeps it on for good. Nothing of camcc is read before it runs.
+    if (!enableCbcr(gCam.gcc.va, GCC_CAMERA_AHB_CBCR)) return -2;
     uint32_t gccAhb = rd32(gCam.gcc.va, GCC_CAMERA_AHB_CBCR);
     uint32_t titanGdsc = rd32(gCam.camcc.va, CAMCC_TITAN_TOP_GDSCR);
     gCam.titanGdscBefore = titanGdsc;
@@ -415,103 +316,135 @@ int runStage1(void) {
     return 0;
 }
 
-int runStage2(void) {
-    if (!mapRegion(CAM_CCI0_PHYS, CAM_CCI_SIZE, gCam.cci0) ||
-        !mapRegion(CAM_CCI1_PHYS, CAM_CCI_SIZE, gCam.cci1)) {
-        return -10;
+// ---- stage 2: CameraProbe.h on the real registers ----
+struct cam_probe_result gProbe;
+
+uintptr_t camVa(uint64_t pa) {
+    const struct {uint64_t pa, size; Region &region;} windows[] = {
+        {CAM_GCC_PHYS, CAM_GCC_SIZE, gCam.gcc}, {CAM_CAMCC_PHYS, CAM_CAMCC_SIZE, gCam.camcc},
+        {CAM_TLMM_NORTH_PHYS, CAM_TLMM_TILE_SIZE, gCam.tlmmNorth}, {CAM_CCI0_PHYS, CAM_CCI_SIZE, gCam.cci0}, {CAM_CCI1_PHYS, CAM_CCI_SIZE, gCam.cci1},
+        {CAM_CSIPHY1_PHYS, CAM_CSIPHY1_SIZE, gCam.csiphy1}, {CAM_CSIPHY4_PHYS, CAM_CSIPHY4_SIZE, gCam.csiphy4}, {CAM_IFE_PAGE, CAM_IFE_PAGE_SIZE, gCam.ifePage},
+        {CAM_APPS_SMMU_PHYS, CAM_APPS_SMMU_SIZE, gCam.smmu}, {CAM_REFGEN_PHYS, 0x1000, gCam.refgen},
+    };
+    for (const auto &w : windows) if (w.region.va && pa >= w.pa && pa < w.pa + w.size) return w.region.va + static_cast<uintptr_t>(pa - w.pa);
+    panic("PipaCamera: %llx", static_cast<unsigned long long>(pa));
+}
+uint32_t ioRd(void *, uint64_t pa) {return rd32(camVa(pa), 0);}
+void ioWr(void *, uint64_t pa, uint32_t v) {wr32(camVa(pa), 0, v);}
+void ioDelay(void *, unsigned us) {if (us >= 1000) IOSleep((us + 999) / 1000); else IODelay(us);}
+
+// One supply on, through active TCS 0 of apps_rsc DRV2 (the audio and sensor DSPs use TCS 1, Wi-Fi TCS 0 once at its start; PipaWifiPcie.cpp
+// rpmhVoteVreg is the pattern). Unlike there the TCS's interrupt stays disabled: PipaAdsp.cpp's handler of that line clears TCS 1 only, so TCS
+// 0's would never go away. The three commands' own status says when they are done.
+int ioRail(void *, const char *name, uint32_t mv) {
+    static uintptr_t db, rsc;
+    if (!db) db = static_cast<uintptr_t>(ml_io_map(GPB_CMD_DB_BASE, GPB_CMD_DB_BYTES));
+    if (!rsc) rsc = static_cast<uintptr_t>(ml_io_map(0x18220000, 0x10000));
+    if (!db || !rsc) return -1;
+    gpb_cmd_db_entry e = {};
+    if (gpb_cmd_db_find(reinterpret_cast<const uint8_t *>(db), GPB_CMD_DB_BYTES, name, &e) || !e.address) return -2;
+    constexpr uint32_t kTcs = 0xd00, kControl = 0x14, kIdle = 0x18, kEnable = 0x1c, kMsg = 0x30, kAddr = 0x34, kData = 0x38, kStatus = 0x3c, kCmd = 20;
+    const uint32_t config = rd32(rsc, 0x0c);
+    if (((config >> 12) & 0x3f) < 2 || ((config >> 27) & 0x1f) < 3) return -3;
+    bool idle = false;
+    for (unsigned i = 0; i < 1000 && !idle; ++i) {idle = rd32(rsc, kTcs + kIdle) != 0; if (!idle) IODelay(10);}
+    if (!idle || (rd32(rsc, kTcs) & 1u)) return -4;                        // somebody is using TCS 0
+    const uint32_t regs[3] = {e.address + 0, e.address + 8, e.address + 4}; // voltage, mode, enable
+    const uint32_t data[3] = {mv & 0x1fff, 7, 1};                           // mode 7: PMIC5 high power
+    wr32(rsc, kTcs + kEnable, 0);
+    for (unsigned c = 0; c < 3; ++c) {
+        wr32(rsc, kTcs + kMsg + kCmd * c, 8u | 1u << 16 | 1u << 8);          // length 8, write, response required
+        wr32(rsc, kTcs + kAddr + kCmd * c, regs[c]);
+        wr32(rsc, kTcs + kData + kCmd * c, data[c]);
     }
-
-    // 1. Enable GCC camera clocks
-    if (!enableCbcr(gCam.gcc.va, GCC_CAMERA_AHB_CBCR) ||
-        !enableCbcr(gCam.gcc.va, GCC_CAMERA_HF_AXI_CBCR) ||
-        !enableCbcr(gCam.gcc.va, GCC_CAMERA_SF_AXI_CBCR) ||
-        !enableCbcr(gCam.gcc.va, GCC_CAMERA_XO_CBCR)) {
-        return -11;
+    wr32(rsc, kTcs + kEnable, 7);
+    uint32_t control = rd32(rsc, kTcs + kControl);
+    control &= ~(1u << 24); wr32(rsc, kTcs + kControl, control);
+    control &= ~(1u << 16); wr32(rsc, kTcs + kControl, control);
+    wr32(rsc, kTcs + kControl, 1u << 16);
+    wr32(rsc, kTcs + kControl, 1u << 16 | 1u << 24);
+    IODelay(100);
+    bool done = false;
+    for (unsigned i = 0; i < 2000 && !done; ++i) {
+        done = rd32(rsc, kTcs + kIdle) != 0;
+        for (unsigned c = 0; c < 3; ++c) done = done && (rd32(rsc, kTcs + kStatus + kCmd * c) & 1u << 16);
+        if (!done) IODelay(5);
     }
+    IOLog("PipaCamera: %s @%x %u mV %s (status %x %x %x)\n", name, e.address, mv, done ? "on" : "NO ANSWER", rd32(rsc, kTcs + kStatus),
+          rd32(rsc, kTcs + kStatus + kCmd), rd32(rsc, kTcs + kStatus + 2 * kCmd));
+    wr32(rsc, kTcs + 0x08, 1);
+    wr32(rsc, kTcs + kEnable, 0);
+    return done ? 0 : -5;
+}
 
-    // 2. Power on TITAN_TOP_GDSC (depends on RPMHPD_MMCX already voted by bootloader/PMGR)
-    if (!enableGdsc(gCam.camcc.va, CAMCC_TITAN_TOP_GDSCR)) {
-        return -12;
+int runStage2(bool scan) {
+    if (!mapRegion(CAM_CCI0_PHYS, CAM_CCI_SIZE, gCam.cci0) || !mapRegion(CAM_CCI1_PHYS, CAM_CCI_SIZE, gCam.cci1)) return -10;
+    const struct cam_io io = {nullptr, ioRd, ioWr, ioDelay, ioRail};
+    const int rc = cam_probe_sensors(&io, scan, &gProbe);
+    gCam.cci0Ver = gProbe.cci_version[0];
+    gCam.cci1Ver = gProbe.cci_version[1];
+    for (unsigned s = 0; s < CAM_SENSOR_COUNT; ++s) {
+        const unsigned a = gProbe.rc[s][0] == 0 && gProbe.id[s][0] == pipa_camera_sensors[s].chip_id_expected ? 0 : gProbe.rc[s][1] == 0 ? 1 : 0;
+        (s ? pipa_camera_front_chip_id : pipa_camera_rear_chip_id) = gProbe.id[s][a];
+        (s ? gCam.frontAddrFound : gCam.rearAddrFound) = gProbe.rc[s][a] ? 0 : a ? pipa_camera_sensors[s].i2c_addr_alt : pipa_camera_sensors[s].i2c_addr;
+        IOLog("PipaCamera: %s %s: rc %d/%d id %x/%x\n", pipa_camera_sensors[s].name, gProbe.found[s] ? "FOUND" : "not found", gProbe.rc[s][0],
+              gProbe.rc[s][1], gProbe.id[s][0], gProbe.id[s][1]);
     }
-
-    // 3. Bring up CAMCC AHB/AXI/CCI/MCLK clocks on safe 19.2 MHz BI_TCXO root
-    (void)configRcgTcxo(gCam.camcc.va, CAMCC_SLOW_AHB_RCG);
-    (void)configRcgTcxo(gCam.camcc.va, CAMCC_CAMNOC_AXI_RCG);
-    (void)configRcgTcxo(gCam.camcc.va, CAMCC_CCI_0_RCG);
-    (void)configRcgTcxo(gCam.camcc.va, CAMCC_CCI_1_RCG);
-    (void)configRcgTcxo(gCam.camcc.va, CAMCC_MCLK0_RCG);
-    (void)configRcgTcxo(gCam.camcc.va, CAMCC_MCLK3_RCG);
-
-    if (!enableCbcr(gCam.camcc.va, CAMCC_CPAS_AHB_CBCR) ||
-        !enableCbcr(gCam.camcc.va, CAMCC_CORE_AHB_CBCR) ||
-        !enableCbcr(gCam.camcc.va, CAMCC_CAMNOC_AXI_CBCR) ||
-        !enableCbcr(gCam.camcc.va, CAMCC_CCI_0_CBCR) ||
-        !enableCbcr(gCam.camcc.va, CAMCC_CCI_1_CBCR) ||
-        !enableCbcr(gCam.camcc.va, CAMCC_MCLK0_CBCR) ||
-        !enableCbcr(gCam.camcc.va, CAMCC_MCLK3_CBCR)) {
-        return -13;
-    }
-
-    // 4. Configure TLMM NORTH pins for CCI0_I2C0, CCI1_I2C1, MCLK0/3, AVDD GPIO LDOs, and active-low resets
-    tlmmConfigPin(CAM_GPIO_CCI0_I2C0_SDA, CAM_TLMM_PULL_UP,   CAM_TLMM_FUNC_CCI_I2C,  CAM_TLMM_DRV_4MA, 0);
-    tlmmConfigPin(CAM_GPIO_CCI0_I2C0_SCL, CAM_TLMM_PULL_UP,   CAM_TLMM_FUNC_CCI_I2C,  CAM_TLMM_DRV_4MA, 0);
-    tlmmConfigPin(CAM_GPIO_CCI1_I2C1_SDA, CAM_TLMM_PULL_UP,   CAM_TLMM_FUNC_CCI_I2C,  CAM_TLMM_DRV_4MA, 0);
-    tlmmConfigPin(CAM_GPIO_CCI1_I2C1_SCL, CAM_TLMM_PULL_UP,   CAM_TLMM_FUNC_CCI_I2C,  CAM_TLMM_DRV_4MA, 0);
-    tlmmConfigPin(CAM_GPIO_REAR_MCLK0,    CAM_TLMM_PULL_NONE, CAM_TLMM_FUNC_CAM_MCLK, CAM_TLMM_DRV_4MA, 0);
-    tlmmConfigPin(CAM_GPIO_FRONT_MCLK3,   CAM_TLMM_PULL_NONE, CAM_TLMM_FUNC_CAM_MCLK, CAM_TLMM_DRV_4MA, 0);
-
-    // Hold both sensors in reset (active-low -> drive LOW), enable AVDD fixed LDOs (135 us ramp -> 2 ms), then release reset
-    tlmmConfigPin(CAM_GPIO_REAR_RESET,    CAM_TLMM_PULL_NONE, CAM_TLMM_FUNC_GPIO, CAM_TLMM_DRV_2MA, 1);
-    tlmmConfigPin(CAM_GPIO_FRONT_RESET,   CAM_TLMM_PULL_NONE, CAM_TLMM_FUNC_GPIO, CAM_TLMM_DRV_2MA, 1);
-    tlmmSetOut(CAM_GPIO_REAR_RESET, 0);
-    tlmmSetOut(CAM_GPIO_FRONT_RESET, 0);
-
-    tlmmConfigPin(CAM_GPIO_REAR_VANA_EN,  CAM_TLMM_PULL_NONE, CAM_TLMM_FUNC_GPIO, CAM_TLMM_DRV_2MA, 1);
-    tlmmConfigPin(CAM_GPIO_FRONT_VANA_EN, CAM_TLMM_PULL_NONE, CAM_TLMM_FUNC_GPIO, CAM_TLMM_DRV_2MA, 1);
-    tlmmSetOut(CAM_GPIO_REAR_VANA_EN, 1);
-    tlmmSetOut(CAM_GPIO_FRONT_VANA_EN, 1);
-    IOSleep(2);
-
-    tlmmSetOut(CAM_GPIO_REAR_RESET, 1);
-    tlmmSetOut(CAM_GPIO_FRONT_RESET, 1);
-    IOSleep(6); // OV13B10 requires >= 5 ms after XSHUTDN deassert (ov13b10.c:1234)
-
-    // 5. Reset & init CCI0 and CCI1 at 19.2 MHz Standard mode (100 kHz) for reliable ID probe
-    gCam.cci0Ver = rd32(gCam.cci0.va, CCI_HW_VERSION);
-    gCam.cci1Ver = rd32(gCam.cci1.va, CCI_HW_VERSION);
-    if (!cciResetAndInit(gCam.cci0.va, CAM_CCI_CLK_19_2MHZ, CAM_CCI_MODE_STANDARD) ||
-        !cciResetAndInit(gCam.cci1.va, CAM_CCI_CLK_19_2MHZ, CAM_CCI_MODE_STANDARD)) {
-        return -14;
-    }
-
-    // 6. Probe Rear OV13B10 on cci0_i2c0 (0x10, fallback 0x36): 24-bit BE chip ID at 0x300a == 0x560d42
-    const uint8_t rearAddrs[2] = { OV13B10_I2C_ADDR, OV13B10_I2C_ADDR_ALT };
-    for (unsigned i = 0; i < 2u; ++i) {
-        uint8_t id[3] = {0, 0, 0};
-        if (cciReadReg16(gCam.cci0.va, 0u, rearAddrs[i], OV13B10_REG_CHIP_ID, id, 3u) == 0) {
-            uint32_t chipId = ((uint32_t)id[0] << 16) | ((uint32_t)id[1] << 8) | id[2];
-            pipa_camera_rear_chip_id = chipId;
-            gCam.rearAddrFound = rearAddrs[i];
-            if (chipId == OV13B10_CHIP_ID) break;
-        }
-    }
-
-    // 7. Probe Front HI846 on cci1_i2c1 (0x20, fallback 0x21): 0x0f16 (L=0x46), 0x0f17 (H=0x08) -> 0x0846
-    const uint8_t frontAddrs[2] = { HI846_I2C_ADDR, HI846_I2C_ADDR_ALT };
-    for (unsigned i = 0; i < 2u; ++i) {
-        uint8_t lo = 0, hi = 0;
-        if (cciReadReg16(gCam.cci1.va, 1u, frontAddrs[i], HI846_REG_CHIP_ID_L, &lo, 1u) == 0 &&
-            cciReadReg16(gCam.cci1.va, 1u, frontAddrs[i], HI846_REG_CHIP_ID_H, &hi, 1u) == 0) {
-            uint32_t chipId = ((uint32_t)hi << 8) | lo;
-            pipa_camera_front_chip_id = chipId;
-            gCam.frontAddrFound = frontAddrs[i];
-            if (chipId == HI846_CHIP_ID) break;
-        }
-    }
-
+    if (rc) return -10 + gProbe.step;                                        // -11 to -17: CameraProbe.h step 1 to 7
     pipa_camera_stage_done = 2u;
     updateRow("cci");
     return 0;
+}
+
+// ---- one frame: CameraCapture.h on the real registers ----
+struct cam_capture_result gShot;
+struct cam_stream gLive;
+IOLock *gLiveLock = nullptr;
+void *gLivePart = nullptr;                                                   // the reader's copy buffer, 64 KiB, kept once allocated
+uint64_t liveNow(void *) {uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000;}
+void liveLock(void *, int on) {if (on) IOLockLock(gLiveLock); else IOLockUnlock(gLiveLock);}
+
+int runCapture(int what, struct cam_stream *live = nullptr) {
+#ifdef PIPA_CAMERA_HAVE_TABLES
+    if (&vm_first_phys && &vm_last_phys && CAM_FRAME_PA + CAM_FRAME_SIZE > vm_first_phys && CAM_FRAME_PA < vm_last_phys) return -40;   // XNU's own memory
+    if (!mapRegion(CAM_CCI0_PHYS, CAM_CCI_SIZE, gCam.cci0) || !mapRegion(CAM_CCI1_PHYS, CAM_CCI_SIZE, gCam.cci1) ||
+        !mapRegion(CAM_CSIPHY1_PHYS, CAM_CSIPHY1_SIZE, gCam.csiphy1) || !mapRegion(CAM_CSIPHY4_PHYS, CAM_CSIPHY4_SIZE, gCam.csiphy4) ||
+        !mapRegion(CAM_IFE_PAGE, CAM_IFE_PAGE_SIZE, gCam.ifePage) || !mapRegion(CAM_APPS_SMMU_PHYS, CAM_APPS_SMMU_SIZE, gCam.smmu) ||
+        !mapRegion(CAM_REFGEN_PHYS, 0x1000, gCam.refgen) || !mapRegion(CAM_FRAME_PA, CAM_FRAME_SIZE, gCam.frame, kIOMapWriteCombineCache)) return -41;
+    const unsigned source = what == 8 ? CAM_SOURCE_GENERATOR : what == 5 || what == 7 || what == 21 ? CAM_SENSOR_FRONT : CAM_SENSOR_REAR_WIDE;
+    const struct cam_io io = {nullptr, ioRd, ioWr, ioDelay, ioRail};
+    const struct cam_frame_mem memory = {reinterpret_cast<volatile uint8_t *>(gCam.frame.va), CAM_FRAME_PA, CAM_FRAME_SIZE};
+    const int rc = cam_capture(&io, &memory, cam_sensor_tables, source, what == 4 || what == 6 || what == 10 || what == 12 || what >= 20 ? 2 : 0, what == 6 || what == 7,
+                              what == 10 || what == 11 || what == 20 ? 2 : what == 12 ? 1 : 0, live, &gShot);
+    const struct cam_capture_result &r = gShot;
+    IOLog("PipaCamera: frame source %u %ux%u stride %u lanes %u id %x step %d detail %x valid %d pll %x refgen %x csid %x ife %x\n", r.source, r.width, r.height,
+          r.stride, r.lanes, r.id, r.step, r.detail, r.valid, r.pll, r.refgen, r.csid_version, r.ife_version);
+    for (unsigned i = 0; i < r.attempts; ++i) {
+        const struct cam_attempt &a = r.attempt[i];
+        IOLog("PipaCamera: try %u settle %u ms %u rx %x packets %u ecc %x crc %u long %x short %x rdi %x ife %x bus %x phy %x\n", i, a.settle, a.ms, a.rx, a.packets,
+              a.ecc, a.crc, a.long_packet, a.short_packet, a.rdi, a.ife, a.bus, a.phy);
+    }
+    IOLog("PipaCamera: smmu bank %u masked %x exact %x refused %x fault %x; written %u of %u mean %u (%u-%u) clipped %u sites %u %u %u %u exposure %u gain %u ae %u/%u\n",
+          r.smmu_bank, r.smmu_masked, r.smmu_exact, r.smmu_refused, r.smmu_fault, r.written, r.expected, r.mean, r.lowest, r.highest, r.clipped, r.site[0],
+          r.site[1], r.site[2], r.site[3], r.coarse, r.gain, r.ae_state, r.ae_frames);
+    if (r.focus_state) {
+        char list[160] = "";
+        for (unsigned i = 0, n = 0; i < r.focus_count && n < sizeof list - 16; ++i) n += snprintf(list + n, sizeof list - n, " %u:%u", r.focus_at[i], r.focus_score[i]);
+        IOLog("PipaCamera: focus state %u best %u of%s\n", r.focus_state, r.focus_best, list);
+    }
+    if (live) {
+        const unsigned ms = static_cast<unsigned>((live->last_us - live->first_us) / 1000);
+        IOLog("PipaCamera: live state %d frames %u in %u ms bad %u starved %u worst gap %u us crc %u exposure %u gain %u changes %u mean %u ife %x address %x %x %x %x buffers of %x\n",
+              live->state, live->frames, ms, live->bad, live->starved, live->worst_gap_us, live->crc, r.coarse, r.gain, live->exposure_changes, r.mean, live->ife, live->status[0],
+              live->status[1], live->status[2], live->status[3], live->bytes);
+    }
+    if (rc) return -50 + gShot.step;                                         // -51 to -59: CameraCapture.h step 1 to 9
+    pipa_camera_stage_done = 3u;
+    return 0;
+#else
+    (void)what;
+    return -42;                                                              // built without CameraSensorTables.h
+#endif
 }
 
 int runStage3(void) {
@@ -791,6 +724,126 @@ extern "C" int pipa_camera_dequeue_frame(uint32_t sensor_id, struct cam_frame_de
     return rc;
 }
 
+// kern.pipa_camera (PipaProf.c, root only): 1 reads clock and power state, 2 reads both sensors' chip IDs, 3 also scans both buses, 4 to 9 take one frame.
+static volatile uint32_t gCameraBusy;
+static bool cameraClaim(void) {
+    uint32_t none = 0;
+    return __atomic_compare_exchange_n(&gCameraBusy, &none, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+// Commands 20 (rear 2104x1560) and 21 (front 1920x1080): continuous frames from a thread of their own, until command 22, an error, or ten seconds
+// without a reader of kern.pipa_camera_live. The camera stays claimed all that time.
+static void liveThread(void *what, wait_result_t) {
+    int rc = runStage1();
+    if (!rc) rc = runCapture(static_cast<int>(reinterpret_cast<uintptr_t>(what)), &gLive);
+    pipa_camera_error = rc;
+    IOLockLock(gLiveLock);
+    if (gLive.state == CAM_STREAM_STARTING || rc) gLive.state = CAM_STREAM_FAILED;
+    gLive.latest = -1;
+    IOLockUnlock(gLiveLock);
+    IOLog("PipaCamera: live ended: %d\n", rc);
+    while (gLive.held >= 0) IOSleep(1);                                      // a reader still copies: no new capture into its buffer
+    __atomic_store_n(&gCameraBusy, 0, __ATOMIC_RELEASE);
+    thread_terminate(current_thread());
+}
+static int liveStart(int what) {
+    if ((!gLiveLock && !(gLiveLock = IOLockAlloc())) || (!gLivePart && !(gLivePart = IOMallocAligned(65536, 16)))) {
+        __atomic_store_n(&gCameraBusy, 0, __ATOMIC_RELEASE);
+        return 12;
+    }
+    IOLockLock(gLiveLock);
+    bzero(&gLive, sizeof gLive);
+    gLive.now_us = liveNow; gLive.lock = liveLock; gLive.latest = gLive.held = -1; gLive.state = CAM_STREAM_STARTING;
+    IOLockUnlock(gLiveLock);
+    thread_t thread = nullptr;
+    if (kernel_thread_start(liveThread, reinterpret_cast<void *>(static_cast<uintptr_t>(what)), &thread) != KERN_SUCCESS) {
+        gLive.state = CAM_STREAM_FAILED;
+        __atomic_store_n(&gCameraBusy, 0, __ATOMIC_RELEASE);
+        return 12;
+    }
+    thread_deallocate(thread);
+    return 0;
+}
+// The reader (PipaProf.c, one at a time): begin fills the header and, with hold, takes the newest frame until end. Returns its bytes, 0 when there is none.
+extern "C" unsigned long pipa_camera_live_begin(struct pipa_camera_live_header *h, int hold) {
+    bzero(h, sizeof *h);
+    h->magic = PIPA_CAMERA_LIVE_MAGIC;
+    if (!gLiveLock) return 0;
+    int b;
+    if (hold) b = cam_stream_hold(&gLive);
+    else {IOLockLock(gLiveLock); b = gLive.state == CAM_STREAM_RUNNING ? gLive.latest : -1; gLive.read_us = liveNow(nullptr); IOLockUnlock(gLiveLock);}
+    const struct cam_capture_result &r = gShot;
+    h->state = gLive.state; h->source = r.source; h->width = r.width; h->height = r.height; h->stride = r.stride; h->frames = gLive.frames; h->bad = gLive.bad;
+    h->starved = gLive.starved; h->worst_gap_us = gLive.worst_gap_us; h->exposure_changes = gLive.exposure_changes; h->coarse = r.coarse; h->gain = r.gain; h->mean = r.mean;
+    for (unsigned i = 0; i < 4; ++i) h->site[i] = r.site[i];
+    h->focus_state = r.focus_state; h->focus_best = r.focus_best; h->crc = gLive.crc; h->now_us = liveNow(nullptr); h->first_us = gLive.first_us; h->last_us = gLive.last_us;
+    h->bayer = r.source == CAM_SENSOR_FRONT;
+    if (b < 0) return 0;
+    h->seq = gLive.seqs[b]; h->time_us = gLive.stamps[b];
+    return static_cast<unsigned long>(r.stride) * r.height;
+}
+extern "C" void pipa_camera_live_copy(void *to, unsigned long at, unsigned long size) {
+    const int b = gLive.held;
+    if (b < 0 || !gCam.frame.va) {bzero(to, size); return;}
+    const volatile uint64_t *from = reinterpret_cast<volatile uint64_t *>(gCam.frame.va + static_cast<uintptr_t>(gLive.bytes) * static_cast<unsigned>(b) + at);
+    uint64_t *out = static_cast<uint64_t *>(to);
+    for (unsigned long i = 0; i + 2 <= size / 8; i += 2) {
+        uint64_t x, y;
+        __asm__ volatile("ldp %0, %1, [%2]" : "=r"(x), "=r"(y) : "r"(from + i));          // pairs: the mapping is uncached
+        out[i] = x; out[i + 1] = y;
+    }
+}
+extern "C" void *pipa_camera_live_part(void) {return gLivePart;}
+extern "C" void pipa_camera_live_end(void) {cam_stream_release(&gLive);}
+extern "C" int pipa_camera_command(int what) {
+    if (what == 22) {gLive.stop = 1; return 0;}
+    if (what < 1 || (what > 12 && what != 20 && what != 21)) return 22;
+    if (!cameraClaim()) return 16;
+    if (what >= 20) {
+        pipa_camera_stage_req = static_cast<uint32_t>(what);
+        pipa_camera_stage_done = 0;
+        IOLog("PipaCamera: command %d\n", what);
+        return liveStart(what);
+    }
+    pipa_camera_stage_req = static_cast<uint32_t>(what);
+    pipa_camera_stage_done = 0;
+    IOLog("PipaCamera: command %d\n", what);
+    int rc = runStage1();
+    if (!rc && what > 1) rc = what > 3 ? runCapture(what) : runStage2(what == 3);
+    pipa_camera_error = rc;
+    updateRow(rc ? "failed" : "command");
+    IOLog("PipaCamera: command %d: %d\n", what, rc);
+    __atomic_store_n(&gCameraBusy, 0, __ATOMIC_RELEASE);
+    return rc ? 5 : 0;
+}
+// kern.pipa_camera_frame: the last frame, packed RAW10. Returns its size; with a buffer also copies [at, at + size) (word reads: the mapping is uncached).
+extern "C" unsigned long pipa_camera_frame(void *to, unsigned long at, unsigned long size) {
+    const unsigned long total = gShot.valid && gCam.frame.va ? static_cast<unsigned long>(gShot.stride) * gShot.height : 0;
+    if (!to) return total;
+    if (at >= total || size > total - at || (at | size) & 7 || !cameraClaim()) return 0;
+    for (unsigned long i = 0; i < size; i += 8)
+        *reinterpret_cast<uint64_t *>(static_cast<char *>(to) + i) = *reinterpret_cast<volatile uint64_t *>(gCam.frame.va + at + i);
+    __atomic_store_n(&gCameraBusy, 0, __ATOMIC_RELEASE);
+    return size;
+}
+extern "C" void pipa_camera_text(char *text, unsigned long size) {
+    if (pipa_camera_stage_req > 3) {
+        const struct cam_capture_result &r = gShot;
+        const struct cam_attempt &a = r.attempt[r.attempts ? r.attempts - 1 : 0];
+        snprintf(text, size, "done %u/%u error %d step %d detail %x valid %d width %u height %u stride %u source %u id %x tries %u settle %u rx %x packets %u ecc %x crc %u "
+                 "bus %x phy %x smmu %x/%x/%x fault %x written %u of %u mean %u low %u high %u sites %u %u %u %u exposure %u gain %u ae %u focus %u at %u", pipa_camera_stage_done,
+                 pipa_camera_stage_req, pipa_camera_error, r.step, r.detail, r.valid, r.width, r.height, r.stride, r.source, r.id, r.attempts, a.settle, a.rx, a.packets, a.ecc,
+                 a.crc, a.bus, a.phy, r.smmu_masked, r.smmu_exact, r.smmu_refused, r.smmu_fault, r.written, r.expected, r.mean, r.lowest, r.highest, r.site[0], r.site[1],
+                 r.site[2], r.site[3], r.coarse, r.gain, r.ae_state, r.focus_state, r.focus_best);
+        return;
+    }
+    const struct cam_probe_result &p = gProbe;
+    snprintf(text, size, "done %u/%u error %d step %d detail %x gdsc %x->%x cci %x %x irq %x | rear %s rc %d %d id %x %x | front %s rc %d %d id %x %x | "
+             "scan %d rear %08x %08x %08x %08x front %08x %08x %08x %08x", pipa_camera_stage_done, pipa_camera_stage_req, pipa_camera_error, p.step, p.detail,
+             gCam.titanGdscBefore, p.gdscr, gCam.cci0Ver, gCam.cci1Ver, p.last_irq, p.found[0] ? "FOUND" : "-", p.rc[0][0], p.rc[0][1], p.id[0][0], p.id[0][1],
+             p.found[1] ? "FOUND" : "-", p.rc[1][0], p.rc[1][1], p.id[1][0], p.id[1][1], p.scanned, p.seen[0][0], p.seen[0][1], p.seen[0][2], p.seen[0][3],
+             p.seen[1][0], p.seen[1][1], p.seen[1][2], p.seen[1][3]);
+}
+
 extern "C" void pipa_camera_probe(void) {
     uint32_t req = 0u;
     PE_parse_boot_argn("pipa-camera", &req, sizeof req);
@@ -806,7 +859,7 @@ extern "C" void pipa_camera_probe(void) {
     if (rc != 0) { pipa_camera_error = rc; updateRow("s1fail"); return; }
     if (req < 2u) return;
 
-    rc = runStage2();
+    rc = runStage2(false);
     if (rc != 0) { pipa_camera_error = rc; updateRow("s2fail"); return; }
     if (req < 3u) return;
 
