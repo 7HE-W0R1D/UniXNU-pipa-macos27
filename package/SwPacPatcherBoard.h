@@ -170,9 +170,17 @@ static inline int swpac_compute_rewrite(uint32_t insn, int canonical_mode,
         return plan->rc;
     }
 
-    // 1. Explicitly refused ARMv8.3+ instructions: ERETAA/ERETAB, PACGA, FJCVTZS.
+    // pipa: PACGA Xd, Xn, Xm -> LSL Xd, Xn, #32, the function the emulator computes for EL0 (SwPacBoard.h). EL0 only:
+    // swpac_patcher_apply() refuses it at EL1.
+    if ((insn & SWPAC_MASK_PACGA) == SWPAC_VAL_PACGA) {
+        plan->new_insn = 0xD3607C00u | (insn & 0x3ffu);
+        plan->kind     = SWPAC_RW_NOP_PAC;
+        plan->rc       = SWPAC_PATCH_OK;
+        return plan->rc;
+    }
+
+    // 1. Explicitly refused ARMv8.3+ instructions: ERETAA/ERETAB, FJCVTZS.
     if (insn == SWPAC_INSN_ERETAA || insn == SWPAC_INSN_ERETAB ||
-        (insn & SWPAC_MASK_PACGA) == SWPAC_VAL_PACGA ||
         (insn & SWPAC_MASK_FJCVTZS) == SWPAC_VAL_FJCVTZS) {
         plan->rc = SWPAC_PATCH_ERR_OPNOTSUPP;
         return plan->rc;
@@ -400,6 +408,11 @@ static inline int swpac_patcher_apply(int enabled, uint64_t va, uint32_t orig_in
         return SWPAC_PATCH_ERR_ALIGN;
     }
 
+    if (is_el1 && (orig_insn & SWPAC_MASK_PACGA) == SWPAC_VAL_PACGA) {
+        if (st) st->refused_opcode++;
+        return SWPAC_PATCH_ERR_OPNOTSUPP;
+    }
+
     swpac_rewrite_plan_t plan;
     int rc = swpac_compute_rewrite(orig_insn, canonical_mode, &plan);
     if (rc != SWPAC_PATCH_OK) {
@@ -449,5 +462,26 @@ static inline int swpac_patcher_apply(int enabled, uint64_t va, uint32_t orig_in
 #ifdef __cplusplus
 }
 #endif
+
+// Main executables (sw-pac-rewrite=2). At every exec, XNU's load_machfile() reads the pages that hold the Mach-O header and
+// load commands back from the page cache and checks them against the signature (mach_loader.c, "invalid initial page"). Small
+// programs have code in those pages (macOS 26.7.1 xpcproxy: __text at 0x9d8, 18 PAC words in the first 4 KiB), and one rewritten
+// word there makes every later exec of that file fail: launchd could start no job (perf12, 2026-12-10). So those pages stay as signed.
+#define SWPAC_MH_MAGIC_64        0xfeedfacfu
+#define SWPAC_MACH_HEADER_64     32ULL
+#define SWPAC_HEADER_SEARCH_MAX  0x100000ULL   // above any plausible load command size: no header read beyond it
+
+// 1 if `va` may be rewritten as far as the header rule goes. read32(ctx, va, &out) returns 0 on success; anything unknown says 0.
+static inline int swpac_main_exe_va_allowed(uint64_t va, uint64_t header_va,
+                                            int (*read32)(void *ctx, uint64_t va, uint32_t *out), void *ctx) {
+    uint32_t magic = 0u, cmds = 0u, first = 0u;
+    if (header_va == 0ULL || (header_va & 0xfffULL) != 0ULL || !read32) return 0;
+    // The header page of any other image (dyld, a bundle) is recognised by its magic.
+    if (read32(ctx, va & ~0xfffULL, &first) != 0 || first == SWPAC_MH_MAGIC_64) return 0;
+    if (va < header_va || va - header_va >= SWPAC_HEADER_SEARCH_MAX) return 1;
+    if (read32(ctx, header_va, &magic) != 0 || magic != SWPAC_MH_MAGIC_64) return 0;
+    if (read32(ctx, header_va + 20ULL, &cmds) != 0 || cmds >= SWPAC_HEADER_SEARCH_MAX - 0x2000ULL) return 0;
+    return va - header_va >= ((SWPAC_MACH_HEADER_64 + cmds + 0xfffULL) & ~0xfffULL);
+}
 
 #endif  // PIPA_SWPAC_PATCHER_BOARD_H

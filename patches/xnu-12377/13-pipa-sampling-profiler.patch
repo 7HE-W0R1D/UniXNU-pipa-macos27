@@ -1,0 +1,59 @@
+pipa: a sampling profiler for the kernel, off unless kern.pipa_prof starts it (package/PipaProf.c).
+
+--- a/osfmk/arm64/sleh.c	2026-12-11 11:51:28
++++ b/osfmk/arm64/sleh.c	2026-12-11 11:51:28
+@@ -3342,12 +3342,54 @@
+ {
+ 	/* kprintf("syscall: %d\n", saved_state64(regs)->x[16]);  */
+ }
++
++/* pipa: sampling profiler (kern.pipa_prof, off by default; package/PipaProf.c). Each interrupt taken while it runs stores
++ * the interrupted PC and the kernel return addresses above it. One record is 10 words: pid | cpu << 32 | user << 40, PC,
++ * then up to 8 return addresses, unslid. */
++extern int proc_pid(struct proc *);
++uint64_t *volatile pipa_prof_buffer;
++volatile uint32_t pipa_prof_next, pipa_prof_limit;
+ 
++__attribute__((noinline))
+ static void
++pipa_prof_sample(arm_saved_state_t *state, bool is_user)
++{
++	uint64_t *buffer = pipa_prof_buffer;
++	const uint32_t index = os_atomic_inc_orig(&pipa_prof_next, relaxed);
++	if (buffer == NULL || index >= pipa_prof_limit) {
++		return;
++	}
++	uint64_t *record = buffer + (size_t)index * 10;
++	struct proc *const proc = current_proc();
++	record[1] = is_user ? get_saved_state_pc(state) : VM_KERNEL_UNSLIDE(get_saved_state_pc(state));
++	if (!is_user) {
++		const vm_offset_t low = current_thread()->kernel_stack;
++		uint64_t fp = get_saved_state_fp(state);
++		record[2] = VM_KERNEL_UNSLIDE(get_saved_state_lr(state));
++		for (unsigned i = 3; i < 10 && low != 0; i++) {
++			if (fp < low || fp > low + kernel_stack_size - 16 || (fp & 15) != 0) {
++				break;
++			}
++			record[i] = VM_KERNEL_UNSLIDE(((uint64_t *)fp)[1]);
++			const uint64_t up = ((uint64_t *)fp)[0];
++			if (up <= fp) {
++				break;
++			}
++			fp = up;
++		}
++	}
++	record[0] = (uint32_t)(proc ? proc_pid(proc) : -1) | ((uint64_t)cpu_number() << 32) | ((uint64_t)is_user << 40) | (1ULL << 41);
++}
++
++static void
+ sleh_interrupt_handler_prologue(arm_saved_state_t *state, unsigned int type)
+ {
+ 	const bool is_user = PSR64_IS_USER(get_saved_state_cpsr(state));
+ 
++	if (__improbable(pipa_prof_buffer != NULL)) {
++		pipa_prof_sample(state, is_user);
++	}
++
+ 	if (is_user == true) {
+ 		/* Sanitize FAR (only if the interrupt occurred while the CPU was in usermode) */
+ 		saved_state64(state)->far = 0;

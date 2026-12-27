@@ -1,0 +1,101 @@
+pipa: prefer the fast cores for foreground work under the clutch scheduler (off unless kern.pipa_slow_cores is set).
+
+--- a/osfmk/kern/sched_prim.c	2026-12-11 13:46:41
++++ b/osfmk/kern/sched_prim.c	2026-12-11 13:46:41
+@@ -5085,6 +5085,23 @@
+ 	return PROCESSOR_NULL;
+ }
+ #else /* !CONFIG_SCHED_SMT */
++/*
++ * pipa: cores of unequal speed under the clutch scheduler, which takes them as equal. pipa_slow_cores is the mask of the slow ones
++ * (kern.pipa_slow_cores, package/PipaProf.c); 0 leaves the choice as it was. A thread above the utility priority avoids the
++ * slow cores while a fast one is idle, and the others avoid the fast cores while a slow one is idle.
++ */
++volatile uint64_t pipa_slow_cores;
++uint64_t pipa_avoided_cores(thread_t thread);
++uint64_t
++pipa_avoided_cores(thread_t thread)
++{
++	const uint64_t slow = pipa_slow_cores;
++	if (slow == 0) {
++		return 0;
++	}
++	return thread->sched_pri > BASEPRI_UTILITY ? slow : ~slow;
++}
++
+ /*
+  *	choose_processor:
+  *
+@@ -5106,6 +5123,7 @@
+ {
+ 	processor_set_t pset = starting_pset;
+ 	processor_set_t nset;
++	const uint64_t pipa_avoid = pipa_avoided_cores(thread);
+ 
+ 	assert3u(thread->sched_pri, <=, MAXPRI);
+ 
+@@ -5138,12 +5156,12 @@
+ 				 */
+ 				if ((thread->sched_pri < BASEPRI_RTQUEUES) || processor_is_fast_track_candidate_for_realtime_thread(pset, processor)) {
+ 					uint64_t idle_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask);
+-					uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
++					uint64_t non_avoided_idle_map = idle_map & ~(pset->perfcontrol_cpu_migration_bitmask | pipa_avoid);
+ 					/*
+ 					 * If the rotation bitmask to force a migration is set for this core and there's an idle core that
+ 					 * that needn't be avoided, don't continue running on the same core.
+ 					 */
+-					if (!(bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask, processor->cpu_id) && non_avoided_idle_map != 0)) {
++					if (!(bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask | pipa_avoid, processor->cpu_id) && non_avoided_idle_map != 0)) {
+ 						return processor;
+ 					}
+ 				}
+@@ -5232,8 +5250,8 @@
+ 		/*
+ 		 * Look at the cores that don't need to be avoided next.
+ 		 */
+-		if (pset->perfcontrol_cpu_migration_bitmask != 0) {
+-			uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
++		if ((pset->perfcontrol_cpu_migration_bitmask | pipa_avoid) != 0) {
++			uint64_t non_avoided_idle_map = idle_map & ~(pset->perfcontrol_cpu_migration_bitmask | pipa_avoid);
+ 			cpuid = lsb_next(non_avoided_idle_map, pset->cpu_preferred_last_chosen);
+ 			if (cpuid < 0) {
+ 				cpuid = lsb_first(non_avoided_idle_map);
+--- a/osfmk/kern/sched_clutch.c	2026-12-11 13:46:41
++++ b/osfmk/kern/sched_clutch.c	2026-12-11 13:46:41
+@@ -3199,6 +3199,25 @@
+ 
+ #endif /* !SCHED_TEST_HARNESS */
+ 
++/*
++ * pipa: cores of unequal speed (sched_prim.c, pipa_avoided_cores). When its quantum ends, a thread leaves a core it should avoid if
++ * another one is idle, as sched_edge_thread_avoid_processor() does with the migration bitmask.
++ */
++extern uint64_t pipa_avoided_cores(thread_t thread);
++static bool
++pipa_clutch_thread_avoid_processor(processor_t processor, thread_t thread, ast_t reason)
++{
++	if (!(reason & AST_QUANTUM) || thread->bound_processor == processor || thread->sched_pri >= BASEPRI_RTQUEUES) {
++		return false;
++	}
++	const uint64_t avoid = pipa_avoided_cores(thread);
++	if (!bit_test(avoid, processor->cpu_id)) {
++		return false;
++	}
++	processor_set_t pset = processor->processor_set;
++	return (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask & ~avoid) != 0;
++}
++
+ const struct sched_dispatch_table sched_clutch_dispatch = {
+ 	.sched_name                                     = "clutch",
+ 	.init                                           = sched_clutch_init,
+@@ -3219,8 +3238,8 @@
+ 	.processor_runq_count                           = sched_clutch_runq_count,
+ 	.processor_bound_count                          = sched_clutch_processor_bound_count,
+ 	.multiple_psets_enabled                         = TRUE,
+-	.avoid_processor_enabled                        = FALSE,
+-	.thread_avoid_processor                         = NULL,
++	.avoid_processor_enabled                        = TRUE,
++	.thread_avoid_processor                         = pipa_clutch_thread_avoid_processor,
+ 	.update_thread_bucket                           = sched_clutch_update_thread_bucket,
+ 	.cpu_init_completed                             = NULL,
+ 	.thread_eligible_for_pset                       = NULL,

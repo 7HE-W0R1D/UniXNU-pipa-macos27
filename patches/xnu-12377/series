@@ -11,3 +11,16 @@
 07-trace-gpubundles-open-cs.patch
 08-decmpfs-swpac-verify-clean.patch
 09-swpac-skip-vmtc-revalidate.patch
+10-swpac-cs-ready-reasons.patch
+11-swpac-cs-ready-managed-pages.patch
+12-swpac-main-header-va.patch
+13-pipa-sampling-profiler.patch
+14-pipa-core-preference.patch
+15-pipa-platform-sleep.patch
+16-pipa-no-gpu-carveout.patch
+17-swpac-anonymous-pages.patch
+18-pipa-psci-idle.patch
+19-pipa-bt-h4-pacfix-swpac.patch
+21-root-volume-display-name.patch
+22-pipa-core-pull.patch
+23-compressor-free-reserve-4k.patch

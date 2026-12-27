@@ -532,11 +532,12 @@ frames, and dyld Diagnostics error string).
  }
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -6627,7 +6627,28 @@
+@@ -6627,8 +6627,29 @@
  	} else {
  		ret = externalMethod(selector, args);
  	}
  	ipcExit(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : kIPCLockNone);
+ 	unixnu_note_uc_call(this, selector, args, ret);
  
 +	{
 +		const char *cname = getMetaClass() ? getMetaClass()->getClassName() : nullptr;

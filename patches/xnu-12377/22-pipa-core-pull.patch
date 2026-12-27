@@ -1,0 +1,242 @@
+pipa: foreground work on the fast cores: a fast core that goes idle takes it over from a slow one (kern.pipa_slow_cores + 256), and background work stays on the slow ones (+ 512), and urgent work takes a fast core from less urgent work (+ 1024; package/PipaProf.c).
+
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5091,11 +5091,21 @@
+  * slow cores while a fast one is idle, and the others avoid the fast cores while a slow one is idle.
+  */
+ volatile uint64_t pipa_slow_cores;
++#define PIPA_SLOW_MASK   0xffULL
++#define PIPA_SLOW_STRICT 0x200ULL /* background threads run on the slow cores only, foreground takes a fast core from utility work */
++#define PIPA_SLOW_RANK   0x400ULL /* with STRICT: urgent threads take a fast core from less urgent ones */
+ uint64_t pipa_avoided_cores(thread_t thread);
++bool pipa_slow_cores_only(thread_t thread);
++bool
++pipa_slow_cores_only(thread_t thread)
++{
++	return (pipa_slow_cores & PIPA_SLOW_STRICT) != 0 && (pipa_slow_cores & PIPA_SLOW_MASK) != 0 &&
++	       thread->th_sched_bucket == TH_BUCKET_SHARE_BG && thread->sched_pri <= BASEPRI_UTILITY && thread->bound_processor == PROCESSOR_NULL;
++}
+ uint64_t
+ pipa_avoided_cores(thread_t thread)
+ {
+-	const uint64_t slow = pipa_slow_cores;
++	const uint64_t slow = pipa_slow_cores & PIPA_SLOW_MASK;
+ 	if (slow == 0) {
+ 		return 0;
+ 	}
+@@ -5124,9 +5134,14 @@
+ 	processor_set_t pset = starting_pset;
+ 	processor_set_t nset;
+ 	const uint64_t pipa_avoid = pipa_avoided_cores(thread);
++	const uint64_t pipa_never = pipa_slow_cores_only(thread) ? pipa_avoid : 0;
+ 
+ 	assert3u(thread->sched_pri, <=, MAXPRI);
+ 
++	if (processor != PROCESSOR_NULL && bit_test(pipa_never, processor->cpu_id)) {
++		processor = PROCESSOR_NULL;
++	}
++
+ 	/*
+ 	 * At this point, we may have a processor hint, and we may have
+ 	 * an initial starting pset. If the hint is not in the pset, or
+@@ -5228,7 +5243,7 @@
+ 		/*
+ 		 * Choose an idle processor, in pset traversal order
+ 		 */
+-		uint64_t idle_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask);
++		uint64_t idle_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask & ~pipa_never);
+ 		uint64_t preferred_idle_map = idle_map & pset->perfcontrol_cpu_preferred_bitmask;
+ 
+ 		/* there shouldn't be a pending AST if the processor is idle */
+@@ -5260,7 +5275,34 @@
+ 				processor = processor_array[cpuid];
+ 				pset->cpu_preferred_last_chosen = cpuid;
+ 				return processor;
++			}
++		}
++
++		/*
++		 * pipa: no fast core is idle. One that runs utility or background work makes room for foreground work.
++		 */
++		if ((pipa_slow_cores & PIPA_SLOW_STRICT) != 0 && pipa_avoid != 0 && thread->sched_pri > BASEPRI_UTILITY) {
++			uint64_t busy_map = pset->cpu_state_map[PROCESSOR_RUNNING] & pset->recommended_bitmask & ~pipa_avoid &
++			    ~pset->pending_AST_URGENT_cpu_mask & ~os_atomic_load(&pset->pending_AST_PREEMPT_cpu_mask, relaxed);
++			for (int busy = lsb_first(busy_map); busy >= 0; busy = lsb_next(busy_map, busy)) {
++				if (processor_array[busy]->current_pri <= BASEPRI_UTILITY && !processor_array[busy]->current_is_bound) {
++					return processor_array[busy];
++				}
+ 			}
++			/* Urgent work (the window server's threads run at 79) takes the least urgent fast core from an app instead of a slow one. */
++			if ((pipa_slow_cores & PIPA_SLOW_RANK) != 0 && thread->sched_pri > MAXPRI_USER) {
++				processor_t least = PROCESSOR_NULL;
++				for (int busy = lsb_first(busy_map); busy >= 0; busy = lsb_next(busy_map, busy)) {
++					processor_t other = processor_array[busy];
++					if (other->current_pri <= MAXPRI_USER && !other->current_is_bound &&
++					    (least == PROCESSOR_NULL || other->current_pri < least->current_pri)) {
++						least = other;
++					}
++				}
++				if (least != PROCESSOR_NULL) {
++					return least;
++				}
++			}
+ 		}
+ 
+ 		/*
+@@ -5278,7 +5320,7 @@
+ 		 */
+ 
+ 		uint64_t active_map = ((pset->cpu_state_map[PROCESSOR_RUNNING] | pset->cpu_state_map[PROCESSOR_DISPATCHING]) &
+-		    pset->recommended_bitmask &
++		    pset->recommended_bitmask & ~pipa_never &
+ 		    ~pset->pending_AST_URGENT_cpu_mask);
+ 
+ 		if (SCHED(priority_is_urgent)(thread->sched_pri) == FALSE) {
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -821,6 +821,14 @@
+ 	}
+ 
+ 	return highest_is_aboveui ? highest_bucket : NULL;
++}
++
++/* pipa: a fast core that leaves background work to the slow ones (kern.pipa_slow_cores + 512, sched_prim.c) */
++extern volatile uint64_t pipa_slow_cores;
++static bool
++pipa_fast_core_strict(processor_t processor)
++{
++	return (pipa_slow_cores & 0x200ULL) != 0 && (pipa_slow_cores & 0xffULL) != 0 && !bit_test(pipa_slow_cores & 0xffULL, processor->cpu_id);
+ }
+ 
+ /*
+@@ -896,6 +904,13 @@
+ 			edf_bucket = (bound_bucket->scrb_pqlink.deadline <= unbound_bucket->scrb_pqlink.deadline) ? bound_bucket : unbound_bucket;
+ 		} else {
+ 			edf_bucket = (bound_bucket) ? bound_bucket : unbound_bucket;
++		}
++	}
++	if (edf_bucket != NULL && edf_bucket->scrb_bucket == TH_BUCKET_SHARE_BG && !edf_bucket->scrb_bound && pipa_fast_core_strict(current_processor())) {
++		/* pipa: a fast core passes over background work whose turn it is as long as anything else waits (or runs) */
++		const int other = bitmap_lsb_first(root_clutch->scr_unbound_runnable_bitmap, TH_BUCKET_SCHED_MAX);
++		if (other > TH_BUCKET_FIXPRI && other < TH_BUCKET_SHARE_BG) {
++			edf_bucket = &root_clutch->scr_unbound_buckets[other];
+ 		}
+ 	}
+ 	if (edf_bucket == NULL) {
+@@ -3341,20 +3356,68 @@
+  * another one is idle, as sched_edge_thread_avoid_processor() does with the migration bitmask.
+  */
+ extern uint64_t pipa_avoided_cores(thread_t thread);
++extern bool pipa_slow_cores_only(thread_t thread);
++extern volatile uint64_t pipa_slow_cores;
++#define PIPA_SLOW_MASK 0xffULL
++#define PIPA_SLOW_PULL 0x100ULL /* a fast core that runs out of work takes over the foreground thread of a slow one */
++volatile uint32_t pipa_pulls;
+ static bool
+ pipa_clutch_thread_avoid_processor(processor_t processor, thread_t thread, ast_t reason)
+ {
+-	if (!(reason & AST_QUANTUM) || thread->bound_processor == processor || thread->sched_pri >= BASEPRI_RTQUEUES) {
++	if (thread->bound_processor == processor || thread->sched_pri >= BASEPRI_RTQUEUES) {
+ 		return false;
+ 	}
++	/* With the pull (pipa_clutch_balance), foreground work leaves a slow core at once; everything else changes over when its quantum ends. */
++	if (!(reason & AST_QUANTUM) && !((pipa_slow_cores & PIPA_SLOW_PULL) != 0 && thread->sched_pri > BASEPRI_UTILITY) &&
++	    !pipa_slow_cores_only(thread)) {
++		return false;
++	}
+ 	const uint64_t avoid = pipa_avoided_cores(thread);
+ 	if (!bit_test(avoid, processor->cpu_id)) {
+ 		return false;
+ 	}
++	if (pipa_slow_cores_only(thread)) {
++		return true;
++	}
+ 	processor_set_t pset = processor->processor_set;
+ 	return (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask & ~avoid) != 0;
+ }
+ 
++/*
++ * pipa: SCHED(processor_balance) for cores of unequal speed in one processor set, as sched_edge_balance() does it between sets. The
++ * cores share a run queue, so foreground threads also land on slow cores, and nothing moved them before their quantum ended. The
++ * slow core is signalled; its thread then finds this idle core (pipa_clutch_thread_avoid_processor, choose_processor). Invoked
++ * with the pset locked, returns with it unlocked.
++ */
++static bool
++pipa_clutch_balance(processor_t idle_processor, processor_set_t pset)
++{
++	const uint64_t slow = pipa_slow_cores & PIPA_SLOW_MASK;
++	processor_t from = PROCESSOR_NULL;
++
++	if ((pipa_slow_cores & PIPA_SLOW_PULL) != 0 && idle_processor->state == PROCESSOR_IDLE && idle_processor->is_recommended &&
++	    !bit_test(slow, idle_processor->cpu_id)) {
++		const uint64_t map = pset->cpu_state_map[PROCESSOR_RUNNING] & slow & pset->recommended_bitmask &
++		    ~pset->pending_AST_URGENT_cpu_mask & ~os_atomic_load(&pset->pending_AST_PREEMPT_cpu_mask, relaxed);
++		for (int cpuid = lsb_first(map); cpuid >= 0; cpuid = lsb_next(map, cpuid)) {
++			processor_t processor = processor_array[cpuid];
++			if (processor->current_pri > BASEPRI_UTILITY && processor->current_pri < BASEPRI_RTQUEUES && !processor->current_is_bound &&
++			    (from == PROCESSOR_NULL || processor->current_pri > from->current_pri)) {
++				from = processor;
++			}
++		}
++	}
++	if (from == PROCESSOR_NULL) {
++		pset_unlock(pset);
++		return false;
++	}
++	const sched_ipi_type_t ipi = sched_ipi_action(from, THREAD_NULL, SCHED_IPI_EVENT_REBALANCE);
++	pipa_pulls++;
++	pset_unlock(pset);
++	sched_ipi_perform(from, ipi);
++	return true;
++}
++
+ const struct sched_dispatch_table sched_clutch_dispatch = {
+ 	.sched_name                                     = "clutch",
+ 	.init                                           = sched_clutch_init,
+@@ -3401,7 +3464,7 @@
+ 	.quantum_expire                                 = sched_default_quantum_expire,
+ 	.processor_runq_stats_count_sum                 = sched_clutch_runq_stats_count_sum,
+ 	.thread_update_scan                             = sched_clutch_thread_update_scan,
+-	.processor_balance                              = sched_SMT_balance,
++	.processor_balance                              = pipa_clutch_balance,
+ 	.qos_max_parallelism                            = sched_qos_max_parallelism,
+ 	.check_spill                                    = sched_check_spill,
+ 	.ipi_policy                                     = sched_ipi_policy,
+@@ -3500,6 +3563,17 @@
+ 	} else {
+ 		return pri_one > pri_two;
+ 	}
++}
++
++/* pipa: true on a fast core while only background threads wait in the shared queue, which are not for it */
++static bool
++pipa_clutch_only_background(processor_t processor)
++{
++	sched_clutch_root_t root = sched_clutch_processor_root_clutch(processor);
++	return pipa_fast_core_strict(processor) && root->scr_thr_count != 0 && sched_clutch_bound_runq(processor)->count == 0 &&
++	       root->scr_priority <= BASEPRI_UTILITY &&
++	       bitmap_lsb_first(root->scr_bound_runnable_bitmap, TH_BUCKET_SCHED_MAX) == -1 &&
++	       bitmap_lsb_first(root->scr_unbound_runnable_bitmap, TH_BUCKET_SCHED_MAX) == TH_BUCKET_SHARE_BG;
+ }
+ 
+ /*
+@@ -3526,6 +3600,9 @@
+ 	bool has_prev_thread = mode == SCHED_CLUTCH_TRAVERSE_CHECK_PREEMPT || mode == SCHED_CLUTCH_TRAVERSE_REMOVE_CONSIDER_CURRENT;
+ 	thread_t prev_thread = has_prev_thread ? processor->active_thread : NULL;
+ 
++	if (pipa_clutch_only_background(processor)) {
++		return prev_thread;
++	}
+ 	if (bound_runq->count == 0 && root_clutch->scr_thr_count == 0) {
+ 		/* The runqueue is totally empty */
+ 		assert(bound_pri < MINPRI && clutch_pri < MINPRI);
+@@ -3600,7 +3677,7 @@
+ static boolean_t
+ sched_clutch_processor_queue_empty(processor_t processor)
+ {
+-	return sched_clutch_root_count(sched_clutch_processor_root_clutch(processor)) == 0 &&
++	return (sched_clutch_root_count(sched_clutch_processor_root_clutch(processor)) == 0 || pipa_clutch_only_background(processor)) &&
+ 	       sched_clutch_bound_runq(processor)->count == 0;
+ }
+ 

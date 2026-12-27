@@ -12,6 +12,7 @@ extern "C" {
 
 // Boot-log status row (`BootRamoops.c` logs `swpac: ...`) and live telemetry counters.
 extern char pipa_swpac_row[160];
+void pipa_swpac_refresh_row(void);
 extern volatile uint64_t pipa_swpac_el0_traps;
 extern volatile uint64_t pipa_swpac_el1_traps;
 extern volatile uint64_t pipa_swpac_patched;

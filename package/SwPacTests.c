@@ -133,7 +133,7 @@ static void test_decoder_exhaustive(void) {
     }
 
     assert(swpac_decode(enc_pacga(3U, 10U, 31U)).op == SWPAC_OP_PACGA);
-    assert(swpac_op_patchable(SWPAC_OP_PACGA) == 0);
+    assert(swpac_op_patchable(SWPAC_OP_PACGA) == 1);
     assert(swpac_decode(0xD65F0BFFU).op == SWPAC_OP_RETAA && swpac_decode(0xD65F0FFFU).op == SWPAC_OP_RETAB);
     assert(swpac_decode(0xD69F0BFFU).op == SWPAC_OP_ERETAA && swpac_decode(0xD69F0FFFU).op == SWPAC_OP_ERETAB);
     assert(swpac_decode(enc_braaz(0xD61F081FU, 16U)).op == SWPAC_OP_BRAAZ);
@@ -208,7 +208,10 @@ static void test_pac_qarma_ldraa_and_fjcvtzs(void) {
 
     st.sp = 0x000000016FDFF100ULL; st.pc = 0x1000ULL;
     swpac_emulate(&st, enc_pacga(4U, 31U, 31U), &ccfg, &mops, &res);
-    assert(res.status == SWPAC_RES_OK && (st.x[4] & 0xFFFFFFFFULL) == 0ULL && st.x[4] != 0ULL);
+    assert(res.status == SWPAC_RES_OK && st.x[4] == 0ULL);  // EL0 canonical: Xn << 32, and Xn is XZR here
+    st.x[5] = 0x1122334455667788ULL; st.pc = 0x1000ULL;
+    swpac_emulate(&st, enc_pacga(4U, 5U, 31U), &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_OK && st.x[4] == 0x5566778800000000ULL);
 
     st.is_el1 = 0U;
     swpac_emulate(&st, 0xD69F0BFFU, &ccfg, &mops, &res);
@@ -247,6 +250,48 @@ static void test_pac_qarma_ldraa_and_fjcvtzs(void) {
         swpac_emulate(&st, enc_fjcvtzs(7U, 3U), &ccfg, &mops, &res);
         assert(res.status == SWPAC_RES_OK && st.x[7] == (uint64_t)fj[i].w);
         assert((st.cpsr & SWPAC_PSR_NZCV_MASK) == (fj[i].z ? SWPAC_PSR_Z_BIT : 0U));
+    }
+}
+
+static double bits_dbl(uint64_t b) { double d; memcpy(&d, &b, 8); return d; }
+static void test_frintts(void) {
+    struct swpac_config ccfg = make_cfg(SWPAC_MODE_CANONICAL);
+    struct mock_env env;
+    memset(&env, 0, sizeof(env));
+    struct swpac_mem_ops mops = { &env, mock_read64, mock_read_fp64, mock_read_mem, mock_read_vec128, mock_write_vec128 };
+    struct swpac_cpu_state st;
+    struct swpac_exec_result res;
+    // The word Safari's compiler emitted on 2026-12-15 (FRINT32Z d31, d0), and near misses that the CPU has.
+    assert(swpac_decode(0x1e68401fU).op == SWPAC_OP_FRINTTS && swpac_may_be_emulated(0x1e68401fU));
+    assert(swpac_decode(0x1e65c01fU).op == SWPAC_OP_NONE && swpac_decode(0x1e67c01fU).op == SWPAC_OP_NONE);
+    assert(swpac_op_patchable(SWPAC_OP_FRINTTS) == 0 && swpac_op_is_fast_canonical(SWPAC_OP_FRINTTS) == 0);
+    uint64_t seed = 0x9E3779B97F4A7C15ULL;
+    const double fixed[] = { 0.0, -0.0, 0.5, -0.5, 0.75, -0.75, 1.5, 2.5, -2.5, 3.5, 0.49999999999999994, 2147483647.0, 2147483647.25, 2147483647.5, 2147483648.0,
+        -2147483648.0, -2147483648.5, -2147483648.75, -2147483649.0, 9223372036854774784.0, 9223372036854775808.0, -9223372036854775808.0,
+        -9223372036854777856.0, 1e300, -1e300, 4503599627370495.5, 4503599627370496.0, __builtin_inf(), -__builtin_inf(), __builtin_nan("") };
+    const unsigned count = sizeof fixed / sizeof *fixed;
+    for (unsigned i = 0; i < 2000000U; ++i) {
+        uint64_t in;
+        if (i < count * 8U) memcpy(&in, &fixed[i / 8U], 8);
+        else {
+            seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; in = seed;
+            if (i & 8U) in = (in & 0x800FFFFFFFFFFFFFULL) | ((uint64_t)(1023U - 3U + (unsigned)((seed >> 52) % 72U)) << 52);   // near the integers
+            if (i & 16U) in &= ~0ULL << 32;                                                                             // ties
+        }
+        const unsigned dbl = i & 1U, to64 = (i >> 1) & 1U, nearest = (i >> 2) & 1U;
+        if (!dbl) { float f = (float)bits_dbl(in); uint32_t w; memcpy(&w, &f, 4); in = w; }
+        memset(&st, 0, sizeof(st)); st.pc = 0x1000U; st.cpsr = SWPAC_PSR_C_BIT;
+        env.v[3][0] = dbl ? in : (in | 0xDEADBEEF00000000ULL); env.v[7][0] = env.v[7][1] = ~0ULL;
+        swpac_emulate(&st, 0x1E284000U | dbl << 22 | to64 << 16 | nearest << 15 | 3U << 5 | 7U, &ccfg, &mops, &res);
+        assert(res.status == SWPAC_RES_OK && st.pc == 0x1004U && st.cpsr == SWPAC_PSR_C_BIT && env.v[7][1] == 0ULL && !res.can_tier2_patch);
+        // The definition, with the host's own arithmetic.
+        double x; if (dbl) x = bits_dbl(in); else { float f; uint32_t w = (uint32_t)in; memcpy(&f, &w, 4); x = f; }
+        const double limit = to64 ? 9223372036854775808.0 : 2147483648.0;
+        double r = nearest ? __builtin_rint(x) : __builtin_trunc(x);
+        if (!(r >= -limit && r < limit)) r = -limit;
+        uint64_t want; if (dbl) memcpy(&want, &r, 8); else { float f = (float)r; uint32_t w; memcpy(&w, &f, 4); want = w; }
+        if (env.v[7][0] != want) { printf("FRINT%s%s %s in %016llx got %016llx want %016llx\n", to64 ? "64" : "32", nearest ? "X" : "Z", dbl ? "D" : "S",
+            (unsigned long long)in, (unsigned long long)env.v[7][0], (unsigned long long)want); assert(0); }
     }
 }
 
@@ -680,6 +725,7 @@ static void test_sha3_and_sha512_crypto(void) {
 int main(void) {
     test_decoder_exhaustive();
     test_pac_qarma_ldraa_and_fjcvtzs();
+    test_frintts();
     test_lrcpc_acquire_loads();
     test_flagm_and_dit_ssbs();
     test_fcma_pure_integer_ieee754();

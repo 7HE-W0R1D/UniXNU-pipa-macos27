@@ -3,7 +3,7 @@
 //
 // Emulates:
 //   - FEAT_PAuth (PAC*/AUT*/XPAC*/PACGA/BRAA*/BLRAA*/RETAA/B/ERETAA/B/LDRAA/B)
-//   - FEAT_JSCVT (FJCVTZS)
+//   - FEAT_JSCVT (FJCVTZS), FEAT_FRINTTS (scalar; counted with FJCVTZS)
 //   - FEAT_LRCPC (LDAPRB/LDAPRH/LDAPR32/LDAPR64)
 //   - FEAT_FCMA  (FCADD 4H/8H/2S/4S/2D, FCMLA vector & indexed — pure-integer IEEE-754!)
 //   - FEAT_FlagM (CFINV/RMIF/SETF8/SETF16)
@@ -36,6 +36,9 @@ int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 #ifndef copyin
 int copyin(const uint64_t user_addr, void *kernel_addr, size_t nbytes);
 #endif
+int copyin_atomic32(uint64_t user_addr, uint32_t *kernel_addr);
+void proc_selfname(char *name, int size);
+int proc_selfpid(void);
 uint64_t kvtophys(uint64_t addr);
 extern uint64_t native_pac_keys[11] __attribute__((weak_import));
 }
@@ -62,6 +65,30 @@ struct swpac_xnu_ns64 {
 
 char pipa_swpac_row[160];
 volatile uint64_t pipa_swpac_el0_traps;
+// EL0 traps re-executed instead of raising SIGILL: sr = the word at PC is already a Tier 2 replacement (another core
+// patched it after this core trapped); fr = the instruction read failed (re-execution takes an ordinary fetch fault).
+static volatile uint64_t pipa_swpac_stale_retry, pipa_swpac_fetch_retry;
+// EL0 traps this handler declines (XNU then raises SIGILL): how many, and the last one's PC, word, class and process.
+// Printed by BootRamoops as "swpac-decl: " and to the kernel log.
+static volatile uint64_t pipa_swpac_declined;
+extern "C" { char native_swpac_decl_row[192]; }
+static void swpacNoteDeclined(uint64_t pc, uint32_t insn, uint32_t ec, int fetched) {
+    const uint64_t n = __atomic_add_fetch(&pipa_swpac_declined, 1u, __ATOMIC_RELAXED);
+    char who[17] = {};
+    proc_selfname(who, sizeof who);
+    snprintf(native_swpac_decl_row, sizeof native_swpac_decl_row, "n=%llu pc=%llx insn=%08x ec=%x fetched=%d pid=%d %s",
+             (unsigned long long)n, (unsigned long long)pc, insn, ec, fetched, proc_selfpid(), who);
+}
+static volatile uint64_t pipa_swpac_fetch_fail_pc;  // a second failed read at the same PC falls back to SIGILL
+
+static inline int swpacRetryFailedFetch(uint64_t pc) {
+    if (__atomic_exchange_n(&pipa_swpac_fetch_fail_pc, pc, __ATOMIC_RELAXED) == pc) {
+        __atomic_store_n(&pipa_swpac_fetch_fail_pc, 0ULL, __ATOMIC_RELAXED);
+        return 0;
+    }
+    __atomic_add_fetch(&pipa_swpac_fetch_retry, 1ULL, __ATOMIC_RELAXED);
+    return 1;
+}
 volatile uint64_t pipa_swpac_el1_traps;
 volatile uint64_t pipa_swpac_patched;
 volatile uint64_t pipa_swpac_ldraa;
@@ -74,6 +101,25 @@ volatile uint64_t pipa_swpac_sha3;
 volatile uint64_t pipa_swpac_mem_faults;
 volatile uint64_t pipa_swpac_fast_hits;
 volatile uint32_t pipa_swpac_mode = SWPAC_MODE_CANONICAL;
+
+// pipa diagnostic (kern.pipa_swpac): which instructions still trap after the rewrite. A trap that the rewriter did not
+// remove is counted, and every 1024th is kept with its process. Read by PipaProf.c; unlocked, a torn sample is harmless.
+struct SwPacOtherSample {uint32_t insn, pid; uint64_t pc; char name[16];};
+static constexpr unsigned kOtherSamples = 128;
+static SwPacOtherSample *gOtherSamples;  // allocated at start: the kernel's __DATA has no room for it
+static volatile uint64_t gOtherTraps;
+static void swpacNoteOther(uint32_t insn, uint64_t pc) {
+    const uint64_t n = __atomic_add_fetch(&gOtherTraps, 1ULL, __ATOMIC_RELAXED);
+    SwPacOtherSample *samples = __atomic_load_n(&gOtherSamples, __ATOMIC_ACQUIRE);
+    if (!samples || (n & 0x3ffu)) return;
+    SwPacOtherSample &sample = samples[(n >> 10) % kOtherSamples];
+    sample.insn = insn;
+    sample.pc = pc;
+    sample.pid = static_cast<uint32_t>(proc_selfpid());
+    char name[17] = {};
+    proc_selfname(name, sizeof name);
+    memcpy(sample.name, name, sizeof sample.name);
+}
 
 namespace {
 
@@ -91,6 +137,97 @@ struct swpac_config gCfg = {
 
 PipaSwPac *gService = nullptr;
 
+// Keep the common EL0 count local to each SM8250 core. The eight pipa
+// MPIDRs differ in Aff1. Unknown affinities use the original counters.
+struct alignas(128) CoreTrapCounter {
+    uint64_t hits;
+};
+CoreTrapCounter gCanonicalEl0[8];
+uint32_t gLocalFastCounters;
+uint64_t gProcessSamples[4][2];  // WindowServer, loginwindow, lsd, other; return and other PAC
+constexpr unsigned kPidLimit = 2048;
+constexpr unsigned kPidClassCount = 3;
+struct PidSample {
+    uint32_t nameState;
+    char name[32];
+    uint32_t counts[kPidClassCount];
+};
+struct PidSamplingState {
+    PidSample samples[kPidLimit];
+    uint32_t previous[kPidLimit][kPidClassCount];
+    uint32_t outside, previousOutside;
+};
+PidSamplingState *gPidSampling;
+
+__attribute__((noinline)) void recordPidSample(uint32_t insn) {
+    PidSamplingState *state = __atomic_load_n(&gPidSampling, __ATOMIC_ACQUIRE);
+    if (!state) return;
+    const unsigned pid = static_cast<unsigned>(proc_selfpid());
+    if (pid == 0 || pid >= kPidLimit) {
+        __atomic_fetch_add(&state->outside, 1U, __ATOMIC_RELAXED);
+        return;
+    }
+
+    PidSample &sample = state->samples[pid];
+    uint32_t empty = 0;
+    if (__atomic_load_n(&sample.nameState, __ATOMIC_RELAXED) == 0 &&
+        __atomic_compare_exchange_n(&sample.nameState, &empty, 1U, false,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        proc_selfname(sample.name, sizeof sample.name);
+        for (char &ch : sample.name) {
+            if (ch && (ch <= ' ' || ch > '~')) ch = '_';
+        }
+        __atomic_store_n(&sample.nameState, 2U, __ATOMIC_RELEASE);
+    }
+
+    const swpac_op op = swpac_decode(insn).op;
+    const bool branch = op >= SWPAC_OP_BRAA && op <= SWPAC_OP_BLRABZ;
+    const unsigned kind = swpac_is_authenticated_return(insn) ? 0U : (branch ? 1U : 2U);
+    __atomic_fetch_add(&sample.counts[kind], 1U, __ATOMIC_RELAXED);
+}
+
+__attribute__((noinline)) void recordProcessSample(bool isReturn) {
+    char name[32];
+    proc_selfname(name, sizeof name);
+    unsigned process = 3U;
+    if (!strcmp(name, "WindowServer")) process = 0U;
+    else if (!strcmp(name, "loginwindow")) process = 1U;
+    else if (!strcmp(name, "lsd")) process = 2U;
+    __atomic_fetch_add(&gProcessSamples[process][isReturn ? 0 : 1], 1ULL, __ATOMIC_RELAXED);
+}
+
+uint64_t canonicalEl0Hits(void) {
+    uint64_t total = 0;
+    for (const auto &counter : gCanonicalEl0) {
+        total += __atomic_load_n(&counter.hits, __ATOMIC_RELAXED);
+    }
+    return total;
+}
+
+inline bool countLocalCanonicalEl0(unsigned local, uint32_t insn) {
+    uint64_t mpidr;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+    const unsigned affinity = static_cast<unsigned>(mpidr & 0xffffU);
+    const unsigned cpu = affinity >> 8;
+    if ((affinity & 0xffU) || cpu >= 8 || ((mpidr >> 32) & 0xffU) ||
+        ((mpidr >> 16) & 0xffU)) {
+        return false;
+    }
+    const uint64_t count = __atomic_fetch_add(&gCanonicalEl0[cpu].hits, 1ULL, __ATOMIC_RELAXED);
+    if (local == 4U || local == 5U) {
+        // Take one sample per core per 32,768 hits. Vary the offset
+        // between windows to avoid locking onto a repeating instruction.
+        constexpr uint64_t window = 32768;
+        constexpr uint64_t mask = window - 1;
+        const uint64_t offset = ((count / window) * 40503ULL + cpu * 997ULL) & mask;
+        if ((count & mask) == offset) {
+            if (local == 5U) recordPidSample(insn);
+            else recordProcessSample(swpac_is_authenticated_return(insn) != 0);
+        }
+    }
+    return true;
+}
+
 const char *modeName(enum swpac_mode m) {
     switch (m) {
     case SWPAC_MODE_DISABLED:  return "off";
@@ -102,18 +239,20 @@ const char *modeName(enum swpac_mode m) {
 
 void updateRow(void) {
     snprintf(pipa_swpac_row, sizeof pipa_swpac_row,
-             "swpac: el0=%llu el1=%llu rw=%llu ldraa=%llu lrcpc=%llu fcma=%llu flagm=%llu ps=%llu fj=%llu sha3=%llu m=%s",
-             static_cast<unsigned long long>(pipa_swpac_el0_traps),
-             static_cast<unsigned long long>(pipa_swpac_el1_traps),
-             static_cast<unsigned long long>(pipa_swpac_patched),
-             static_cast<unsigned long long>(pipa_swpac_ldraa),
-             static_cast<unsigned long long>(pipa_swpac_ldapr),
-             static_cast<unsigned long long>(pipa_swpac_fcma),
-             static_cast<unsigned long long>(pipa_swpac_flagm),
-             static_cast<unsigned long long>(pipa_swpac_pstate),
-             static_cast<unsigned long long>(pipa_swpac_fjcvtzs),
-             static_cast<unsigned long long>(pipa_swpac_sha3),
-             modeName(gCfg.mode));
+             "swpac: el0=%llu el1=%llu rw=%llu ldraa=%llu lrcpc=%llu fcma=%llu flagm=%llu ps=%llu fj=%llu sha3=%llu sr=%llu fr=%llu m=%s",
+             static_cast<unsigned long long>(__atomic_load_n(&pipa_swpac_el0_traps, __ATOMIC_RELAXED) + canonicalEl0Hits()),
+             static_cast<unsigned long long>(__atomic_load_n(&pipa_swpac_el1_traps, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&pipa_swpac_patched, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&pipa_swpac_ldraa, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&pipa_swpac_ldapr, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&pipa_swpac_fcma, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&pipa_swpac_flagm, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&pipa_swpac_pstate, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&pipa_swpac_fjcvtzs, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&pipa_swpac_sha3, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&pipa_swpac_stale_retry, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&pipa_swpac_fetch_retry, __ATOMIC_RELAXED)),
+             modeName(static_cast<swpac_mode>(__atomic_load_n(&pipa_swpac_mode, __ATOMIC_RELAXED))));
 }
 
 void loadBootKeys(void) {
@@ -235,7 +374,10 @@ struct TrapMemCtx {
 int safeRead32(uint64_t va, int isEl1, uint32_t *outInsn) {
     if ((va & 3ULL) != 0ULL) return -1;
     if (!isEl1) {
-        return copyin(va, outInsn, sizeof(*outInsn)) == 0 ? 0 : -1;
+        // One single-copy-atomic load: Tier 2 rewrites instruction words in place from other cores, and a byte-wise copyin
+        // can return a mix of the old and new word (measured 2026-12-10: d65f03ff from retab d65f0fff -> ret d65f03c0,
+        // d5c123f0 from dac123f0 -> nop d503201f), which decodes as neither and ended in SIGILL.
+        return copyin_atomic32(va, outInsn) == 0 ? 0 : -1;
     }
     if (kvtophys(va) == 0ULL) return -1;
     *outInsn = *reinterpret_cast<const volatile uint32_t *>(static_cast<uintptr_t>(va));
@@ -312,11 +454,76 @@ inline void writeSsGprXzr(swpac_xnu_ss64 *ss, uint8_t reg, uint64_t val) {
 
 } // namespace
 
+extern "C" unsigned pipa_swpac_process_samples(char *out, unsigned cap) {
+    if (__atomic_load_n(&gLocalFastCounters, __ATOMIC_RELAXED) != 4U) return 0;
+    unsigned long long value[4][2];
+    for (unsigned i = 0; i < 4; ++i) {
+        for (unsigned j = 0; j < 2; ++j) {
+            value[i][j] = __atomic_load_n(&gProcessSamples[i][j], __ATOMIC_RELAXED);
+        }
+    }
+    return snprintf(out, cap, "return/other WindowServer=%llu/%llu loginwindow=%llu/%llu lsd=%llu/%llu other=%llu/%llu",
+                    value[0][0], value[0][1], value[1][0], value[1][1],
+                    value[2][0], value[2][1], value[3][0], value[3][1]);
+}
+
+// Single ramoops writer. Keep interval deltas so a startup burst cannot
+// hide a different process in the later lock-screen samples.
+extern "C" unsigned pipa_swpac_pid_sample_rows(char rows[][112]) {
+    if (__atomic_load_n(&gLocalFastCounters, __ATOMIC_RELAXED) != 5U) return 0;
+    PidSamplingState *state = __atomic_load_n(&gPidSampling, __ATOMIC_ACQUIRE);
+    if (!state) return 0;
+    struct Rank {
+        unsigned pid;
+        uint32_t counts[kPidClassCount];
+        uint32_t total;
+    };
+    Rank top[8] = {};
+    uint32_t total = 0;
+    for (unsigned pid = 1; pid < kPidLimit; ++pid) {
+        Rank sample = {pid, {}, 0};
+        for (unsigned i = 0; i < kPidClassCount; ++i) {
+            const uint32_t count = __atomic_load_n(&state->samples[pid].counts[i], __ATOMIC_RELAXED);
+            sample.counts[i] = count - state->previous[pid][i];
+            state->previous[pid][i] = count;
+            sample.total += sample.counts[i];
+        }
+        total += sample.total;
+        for (unsigned i = 0; i < 8; ++i) {
+            if (sample.total <= top[i].total) continue;
+            const Rank displaced = top[i];
+            top[i] = sample;
+            sample = displaced;
+        }
+    }
+
+    unsigned used = 1;
+    uint32_t shown = 0;
+    for (const Rank &rank : top) {
+        if (!rank.total) break;
+        const PidSample &sample = state->samples[rank.pid];
+        const char *name = __atomic_load_n(&sample.nameState, __ATOMIC_ACQUIRE) == 2U && sample.name[0]
+            ? sample.name : "?";
+        snprintf(rows[used++], 112, "p%u %s return=%u branch=%u data=%u",
+                 rank.pid, name, rank.counts[0], rank.counts[1], rank.counts[2]);
+        shown += rank.total;
+    }
+    const uint32_t outside = __atomic_load_n(&state->outside, __ATOMIC_RELAXED);
+    snprintf(rows[0], 112, "interval=%u shown=%u outside=%u", total, shown, outside - state->previousOutside);
+    state->previousOutside = outside;
+    return used;
+}
+
+extern "C" void pipa_swpac_refresh_row(void) {
+    updateRow();
+}
+
 OSDefineMetaClassAndStructors(PipaSwPac, IOService)
 
 bool PipaSwPac::start(IOService *provider) {
     if (provider && !IOService::start(provider)) return false;
     setName("PipaSwPac");
+    if (!gOtherSamples) __atomic_store_n(&gOtherSamples, static_cast<SwPacOtherSample *>(IOMallocZero(kOtherSamples * sizeof(SwPacOtherSample))), __ATOMIC_RELEASE);
     publishTelemetry();
     registerService();
     return true;
@@ -329,7 +536,7 @@ void PipaSwPac::stop(IOService *provider) {
 void PipaSwPac::publishTelemetry(void) {
     setProperty("Mode", modeName(gCfg.mode));
     setProperty("VABits", static_cast<uint64_t>(gCfg.va_bits), 32);
-    setProperty("EL0Traps", static_cast<uint64_t>(pipa_swpac_el0_traps), 64);
+    setProperty("EL0Traps", __atomic_load_n(&pipa_swpac_el0_traps, __ATOMIC_RELAXED) + canonicalEl0Hits(), 64);
     setProperty("EL1Traps", static_cast<uint64_t>(pipa_swpac_el1_traps), 64);
     setProperty("Tier2Patched", static_cast<uint64_t>(pipa_swpac_patched), 64);
     setProperty("LDRAAEmulated", static_cast<uint64_t>(pipa_swpac_ldraa), 64);
@@ -340,7 +547,7 @@ void PipaSwPac::publishTelemetry(void) {
     setProperty("PstateEmulated", static_cast<uint64_t>(pipa_swpac_pstate), 64);
     setProperty("SHA3Emulated", static_cast<uint64_t>(pipa_swpac_sha3), 64);
     setProperty("MemoryFaults", static_cast<uint64_t>(pipa_swpac_mem_faults), 64);
-    setProperty("FastPathHits", static_cast<uint64_t>(pipa_swpac_fast_hits), 64);
+    setProperty("FastPathHits", __atomic_load_n(&pipa_swpac_fast_hits, __ATOMIC_RELAXED) + canonicalEl0Hits(), 64);
     setProperty("Tier2Available", (&pipa_swpac_try_patch != nullptr) ? 1ULL : 0ULL, 32);
 }
 
@@ -350,18 +557,11 @@ extern "C" uint64_t pipa_swpac_sign_user_ptr(uint64_t ptr, uint32_t key_id, uint
     return swpac_add_pac(ptr, discriminator, k, isData, &gCfg);
 }
 
-extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_state, uint64_t esr, int is_el1) {
-    if (__builtin_expect(!arm_saved_state || gCfg.mode == SWPAC_MODE_DISABLED, 0)) return 0;
-
-    uint32_t ec = static_cast<uint32_t>((esr >> SWPAC_ESR_EC_SHIFT) & SWPAC_ESR_EC_MASK);
-    if (__builtin_expect(ec != SWPAC_ESR_EC_UNCATEGORIZED && ec != SWPAC_ESR_EC_PAC_FAIL, 0)) return 0;
-
-    swpac_xnu_ss64 *ss = static_cast<swpac_xnu_ss64 *>(arm_saved_state);
-    swpac_xnu_ns64 *ns = static_cast<swpac_xnu_ns64 *>(arm_neon_state);
-    uint64_t pc = ss->pc;
-    uint32_t insn = 0U;
-    if (__builtin_expect(safeRead32(pc, is_el1, &insn) != 0, 0)) return 0;
-
+// Keep decoder and full emulation state off the early authenticated-return
+// path. The caller validates the exception and fetches the instruction once.
+static __attribute__((noinline)) int
+handleDecodedInstruction(swpac_xnu_ss64 *ss, swpac_xnu_ns64 *ns, uint64_t pc,
+                         uint32_t insn, int is_el1) {
     // Fast O(1) top-byte pre-filter: bail out immediately for non-emulated UNDEF opcodes.
     if (__builtin_expect(!swpac_may_be_emulated(insn), 0)) return 0;
 
@@ -375,12 +575,7 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
         ss->pc = pc + 4ULL;
         incRelaxed(&pipa_swpac_sha3);
         incRelaxed(&pipa_swpac_fast_hits);
-        uint64_t total = is_el1
-            ? (incRelaxed(&pipa_swpac_el1_traps) + __atomic_load_n(&pipa_swpac_el0_traps, __ATOMIC_RELAXED))
-            : (incRelaxed(&pipa_swpac_el0_traps) + __atomic_load_n(&pipa_swpac_el1_traps, __ATOMIC_RELAXED));
-        if (__builtin_expect(total <= 16ULL || (total & 0xFFULL) == 0ULL, 0)) {
-            updateRow();
-        }
+        incRelaxed(is_el1 ? &pipa_swpac_el1_traps : &pipa_swpac_el0_traps);
         return 1;
     }
 
@@ -405,18 +600,21 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
             ss->pc = swpac_strip_ptr(target, 0U, vb);
         }
 
+        // This mode is selected only when Tier 2 is off. A single
+        // core-local counter covers both the EL0 and fast-path counts.
+        const unsigned local = !is_el1 ? __atomic_load_n(&gLocalFastCounters, __ATOMIC_RELAXED) : 0U;
+        if (local && countLocalCanonicalEl0(local, insn)) {
+            return 1;
+        }
         incRelaxed(&pipa_swpac_fast_hits);
-        uint64_t total = is_el1
-            ? (incRelaxed(&pipa_swpac_el1_traps) + __atomic_load_n(&pipa_swpac_el0_traps, __ATOMIC_RELAXED))
-            : (incRelaxed(&pipa_swpac_el0_traps) + __atomic_load_n(&pipa_swpac_el1_traps, __ATOMIC_RELAXED));
+        incRelaxed(is_el1 ? &pipa_swpac_el1_traps : &pipa_swpac_el0_traps);
 
         if (&pipa_swpac_try_patch != nullptr) {
             if (pipa_swpac_try_patch(pc, insn, is_el1, 1) == 0) {
                 incRelaxed(&pipa_swpac_patched);
+            } else {
+                swpacNoteOther(insn, pc);
             }
-        }
-        if (__builtin_expect(total <= 16ULL || (total & 0xFFULL) == 0ULL, 0)) {
-            updateRow();
         }
         return 1;
     }
@@ -449,9 +647,7 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
     ss->pc   = st.pc;
     ss->cpsr = st.cpsr;
 
-    uint64_t total = is_el1
-        ? (incRelaxed(&pipa_swpac_el1_traps) + __atomic_load_n(&pipa_swpac_el0_traps, __ATOMIC_RELAXED))
-        : (incRelaxed(&pipa_swpac_el0_traps) + __atomic_load_n(&pipa_swpac_el1_traps, __ATOMIC_RELAXED));
+    incRelaxed(is_el1 ? &pipa_swpac_el1_traps : &pipa_swpac_el0_traps);
 
     switch (res.op) {
     case SWPAC_OP_LDRAA:
@@ -459,6 +655,7 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
         incRelaxed(&pipa_swpac_ldraa);
         break;
     case SWPAC_OP_FJCVTZS:
+    case SWPAC_OP_FRINTTS:
         incRelaxed(&pipa_swpac_fjcvtzs);
         break;
     case SWPAC_OP_LDAPRB:
@@ -505,13 +702,83 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
         int canonicalMode = (gCfg.mode == SWPAC_MODE_CANONICAL) ? 1 : 0;
         if (pipa_swpac_try_patch(pc, insn, is_el1, canonicalMode) == 0) {
             incRelaxed(&pipa_swpac_patched);
+        } else {
+            swpacNoteOther(insn, pc);
         }
+    } else if (res.op != SWPAC_OP_FJCVTZS && res.op != SWPAC_OP_FRINTTS) {
+        swpacNoteOther(insn, pc);
     }
 
-    if (__builtin_expect(total <= 16ULL || (total & 0xFFULL) == 0ULL, 0)) {
-        updateRow();
-    }
     return 1;
+}
+
+// The exact words PipaSwPacPatcher writes over a PAC/RCpc instruction (SwPacPatcherBoard.h). None of them raises an
+// uncategorized exception, so finding one at a trapping EL0 PC means the text changed between the trap and the read.
+static inline bool swpacIsTier2Replacement(uint32_t insn) {
+    if (insn == 0xd503201fu || insn == 0xd65f03c0u) return true;                       // NOP, RET
+    if ((insn & 0xfffffc1fu) == 0xd61f0000u || (insn & 0xfffffc1fu) == 0xd63f0000u) return true;  // BR Xn, BLR Xn
+    if ((insn & 0xffc00000u) == 0xf9400000u) return true;                              // LDR Xt, [Xn, #uimm]
+    if ((insn & 0xffe00c00u) == 0xf8400000u || (insn & 0xffe00c00u) == 0xf8400c00u) return true;  // LDUR, LDR pre
+    if ((insn & 0x3ffffc00u) == 0x08dffc00u) return true;                              // LDAR{B,H,,64}
+    if ((insn & 0xfffffc00u) == 0xd3607c00u) return true;                              // LSL Xd, Xn, #32 (from PACGA)
+    return false;
+}
+
+extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_state, uint64_t esr, int is_el1) {
+    if (__builtin_expect(!arm_saved_state || gCfg.mode == SWPAC_MODE_DISABLED, 0)) return 0;
+
+    uint32_t ec = static_cast<uint32_t>((esr >> SWPAC_ESR_EC_SHIFT) & SWPAC_ESR_EC_MASK);
+    if (__builtin_expect(ec != SWPAC_ESR_EC_UNCATEGORIZED && ec != SWPAC_ESR_EC_PAC_FAIL, 0)) return 0;
+
+    swpac_xnu_ss64 *ss = static_cast<swpac_xnu_ss64 *>(arm_saved_state);
+    swpac_xnu_ns64 *ns = static_cast<swpac_xnu_ns64 *>(arm_neon_state);
+    uint64_t pc = ss->pc;
+    uint32_t insn = 0U;
+    const unsigned local = !is_el1 ? __atomic_load_n(&gLocalFastCounters, __ATOMIC_RELAXED) : 0U;
+    if (local >= 3U) {
+        // AArch64 instructions are one aligned word. XNU's atomic copyin
+        // applies the same user address validation and recoverable access.
+        if (__builtin_expect((pc & 3ULL) || copyin_atomic32(pc, &insn) != 0, 0)) {
+            if (pc & 3ULL) return 0;
+            const int retry = swpacRetryFailedFetch(pc);
+            if (!retry) swpacNoteDeclined(pc, 0u, ec, 0);
+            return retry;
+        }
+    } else if (__builtin_expect(safeRead32(pc, is_el1, &insn) != 0, 0)) {
+        if (is_el1 || (pc & 3ULL)) return 0;
+        const int retry = swpacRetryFailedFetch(pc);
+        if (!retry) swpacNoteDeclined(pc, 0u, ec, 0);
+        return retry;
+    }
+
+    // An EL0 authenticated return in canonical mode touches only the return
+    // PC. Use the same opcode test as the generic decoder, after copyin.
+    if (swpac_is_authenticated_return(insn) && !is_el1 && gCfg.mode == SWPAC_MODE_CANONICAL
+        && local >= 2U
+        && countLocalCanonicalEl0(local, insn)) {
+        ss->pc = swpac_strip_ptr(ss->lr, 0U, gCfg.va_bits);
+        return 1;
+    }
+
+    // Exact authenticated branches share the generic decoder's opcode tests.
+    // Read the target before updating LR because the branch can use X30.
+    if (local == 6U && gCfg.mode == SWPAC_MODE_CANONICAL
+        && (swpac_is_branch_zero_modifier(insn) || swpac_is_branch_register_modifier(insn))
+        && countLocalCanonicalEl0(local, insn)) {
+        const unsigned targetRegister = (insn >> 5) & 31U;
+        const uint64_t target = readSsGprXzr(ss, targetRegister);
+        if (insn & (1U << 21)) ss->lr = pc + 4ULL;
+        ss->pc = swpac_strip_ptr(target, 0U, gCfg.va_bits);
+        return 1;
+    }
+
+    const int handled = handleDecodedInstruction(ss, ns, pc, insn, is_el1);
+    if (__builtin_expect(!handled && !is_el1 && ec == SWPAC_ESR_EC_UNCATEGORIZED && swpacIsTier2Replacement(insn), 0)) {
+        incRelaxed(&pipa_swpac_stale_retry);
+        return 1;  // PC unchanged: the exception return refetches the patched word.
+    }
+    if (__builtin_expect(!handled && !is_el1, 0)) swpacNoteDeclined(pc, insn, ec, 1);
+    return handled;
 }
 
 extern "C" int pipa_swpac_handle_sleh(void *arm_saved_state, uint64_t esr, int is_el1) {
@@ -532,10 +799,22 @@ extern "C" void pipa_swpac_probe(void) {
         gCfg.mode = SWPAC_MODE_CANONICAL;
     }
 
-    loadBootKeys();
-    pipa_swpac_mode = static_cast<uint32_t>(gCfg.mode);
-    updateRow();
+    unsigned rewrite = 0, local = 0;
+    PE_parse_boot_argn("sw-pac-rewrite", &rewrite, sizeof(rewrite));
+    PE_parse_boot_argn("sw-pac-local", &local, sizeof(local));
+    if (!rewrite && local == 5U && !__atomic_load_n(&gPidSampling, __ATOMIC_RELAXED)) {
+        auto *sampling = static_cast<PidSamplingState *>(IOMallocZero(sizeof(PidSamplingState)));
+        if (sampling) {
+            __atomic_store_n(&gPidSampling, sampling, __ATOMIC_RELEASE);
+        } else {
+            IOLog("PipaSwPac: PID sampler allocation failed; using mode 3\n");
+            local = 3U;
+        }
+    }
+    __atomic_store_n(&gLocalFastCounters, !rewrite && local <= 6U ? local : 0U, __ATOMIC_RELAXED);
 
+    loadBootKeys();
+    __atomic_store_n(&pipa_swpac_mode, static_cast<uint32_t>(gCfg.mode), __ATOMIC_RELAXED);
     if (!gService) {
         gService = OSTypeAlloc(PipaSwPac);
         if (gService && (!gService->init() || !gService->start(nullptr))) {
@@ -545,4 +824,21 @@ extern "C" void pipa_swpac_probe(void) {
     } else {
         gService->publishTelemetry();
     }
+}
+
+extern "C" unsigned pipa_swpac_report(char *out, unsigned cap) {
+    unsigned used = 0;
+    int n = snprintf(out, cap, "el0=%llu fj=%llu other=%llu patched=%llu\n",
+        (unsigned long long)(__atomic_load_n(&pipa_swpac_el0_traps, __ATOMIC_RELAXED) + canonicalEl0Hits()),
+        (unsigned long long)pipa_swpac_fjcvtzs, (unsigned long long)gOtherTraps, (unsigned long long)pipa_swpac_patched);
+    if (n > 0) used = static_cast<unsigned>(n);
+    for (unsigned i = 0; gOtherSamples && i < kOtherSamples && used + 96 < cap; i++) {
+        const SwPacOtherSample sample = gOtherSamples[i];
+        if (!sample.insn) continue;
+        char name[17] = {};
+        memcpy(name, sample.name, sizeof sample.name);
+        n = snprintf(out + used, cap - used, "%08x %llx %u %s\n", sample.insn, (unsigned long long)sample.pc, sample.pid, name);
+        if (n > 0) used += static_cast<unsigned>(n);
+    }
+    return used;
 }

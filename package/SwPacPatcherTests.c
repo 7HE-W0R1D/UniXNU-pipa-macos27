@@ -103,7 +103,8 @@ static void test_pac_aut_xpac_and_refusals(void) {
     // Strictly refused ARMv8.3+ opcodes: ERETAA, ERETAB, PACGA, FJCVTZS
     CHECK(swpac_compute_rewrite(SWPAC_INSN_ERETAA, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);
     CHECK(swpac_compute_rewrite(SWPAC_INSN_ERETAB, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);
-    CHECK(swpac_compute_rewrite(0x9ac23020u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // PACGA x0, x1, x2
+    CHECK(swpac_compute_rewrite(0x9ac23020u, 1, &p) == SWPAC_PATCH_OK && p.new_insn == 0xd3607c20u);  // PACGA x0, x1, x2 -> LSL x0, x1, #32
+    CHECK(swpac_compute_rewrite(0x9ac23020u, 0, &p) == SWPAC_PATCH_ERR_MODE);
     CHECK(swpac_compute_rewrite(0x1e7e0020u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // FJCVTZS w0, d1
 
     // Ordinary non-PAC instructions & HINT PAC instructions MUST NOT be rewritten
@@ -387,7 +388,41 @@ static void test_lrcpc_and_pstate_imm_rewrites(void) {
     CHECK(swpac_compute_rewrite(0xba00040fu, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // RMIF x0, #0, #0xf
 }
 
+struct fake_user {uint64_t base; uint32_t words[0x8000 / 4]; uint64_t hole;};
+static int fake_read32(void *ctx, uint64_t va, uint32_t *out) {
+    struct fake_user *u = (struct fake_user *)ctx;
+    if (va < u->base || va - u->base >= sizeof u->words || (u->hole && (va & ~0xfffULL) == u->hole)) return -1;
+    *out = u->words[(va - u->base) / 4];
+    return 0;
+}
+// sw-pac-rewrite=2: the pages load_machfile() checks at every exec are never rewritten; code after them is.
+static void test_main_exe_header_rule(void) {
+    static struct fake_user u;
+    const uint64_t h = 0x100a3c000ULL;
+    u.base = h;
+    u.words[0] = SWPAC_MH_MAGIC_64;
+    u.words[5] = 2496u - 32u;                                             // xpcproxy: one header page
+    CHECK(!swpac_main_exe_va_allowed(h + 0x9d8, h, fake_read32, &u));
+    CHECK(!swpac_main_exe_va_allowed(h + 0xffc, h, fake_read32, &u));
+    CHECK(swpac_main_exe_va_allowed(h + 0x1000, h, fake_read32, &u));
+    u.words[5] = 0x1000u - 32u;                                           // exactly one page
+    CHECK(swpac_main_exe_va_allowed(h + 0x1000, h, fake_read32, &u));
+    u.words[5] = 0x1000u - 31u;                                           // one byte more: two pages
+    CHECK(!swpac_main_exe_va_allowed(h + 0x1ffc, h, fake_read32, &u));
+    CHECK(swpac_main_exe_va_allowed(h + 0x2000, h, fake_read32, &u));
+    u.words[0x4000 / 4] = SWPAC_MH_MAGIC_64;                              // another image's header page (dyld)
+    CHECK(!swpac_main_exe_va_allowed(h + 0x4800, h, fake_read32, &u));
+    CHECK(swpac_main_exe_va_allowed(h + 0x5000, h, fake_read32, &u));
+    CHECK(!swpac_main_exe_va_allowed(h + 0x5000, 0, fake_read32, &u));    // forked child before its exec
+    CHECK(!swpac_main_exe_va_allowed(h + 0x5000, h + 4, fake_read32, &u));
+    CHECK(!swpac_main_exe_va_allowed(h + 0x9000, h, fake_read32, &u));    // unreadable page
+    u.hole = h; CHECK(!swpac_main_exe_va_allowed(h + 0x5000, h, fake_read32, &u)); u.hole = 0;
+    u.words[5] = 0xfffffff0u; CHECK(!swpac_main_exe_va_allowed(h + 0x5000, h, fake_read32, &u));
+    u.words[0] = 0; CHECK(!swpac_main_exe_va_allowed(h + 0x5000, h, fake_read32, &u));
+}
+
 int main(void) {
+    test_main_exe_header_rule();
     test_ret_br_blr_rewrites();
     test_pac_aut_xpac_and_refusals();
     test_ldraa_ldrab_exhaustive_bounds();

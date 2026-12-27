@@ -105,6 +105,8 @@ enum swpac_op {
     SWPAC_OP_LDRAB,
     // ARMv8.3 JS FP convert
     SWPAC_OP_FJCVTZS,
+    // ARMv8.5 FEAT_FRINTTS, scalar S and D (Safari's JavaScript compiler emits FRINT32Z on every arm64e Mac without asking)
+    SWPAC_OP_FRINTTS,
     // ARMv8.3 FEAT_LRCPC acquire loads
     SWPAC_OP_LDAPRB,
     SWPAC_OP_LDAPRH,
@@ -175,6 +177,19 @@ static inline int swpac_may_be_emulated(uint32_t insn) {
     return (int)((kTop8Mask[top8 >> 6] >> (top8 & 63U)) & 1ULL);
 }
 
+static inline int swpac_is_authenticated_return(uint32_t insn) {
+    // RETAA and RETAB differ only in the key bit. Keep ERETAA/B separate.
+    return (insn & 0xFFFFFBFFU) == 0xD65F0BFFU;
+}
+
+static inline int swpac_is_branch_zero_modifier(uint32_t insn) {
+    return (insn & 0xFFDFF81FU) == 0xD61F081FU;
+}
+
+static inline int swpac_is_branch_register_modifier(uint32_t insn) {
+    return (insn & 0xFFDFF800U) == 0xD71F0800U;
+}
+
 // ---- Exact ARMv8.3+/v8.4+ Instruction Decoder (Hot-First Top-Byte Dispatch) ----
 static inline struct swpac_decoded swpac_decode(uint32_t insn) {
     struct swpac_decoded d;
@@ -236,9 +251,14 @@ static inline struct swpac_decoded swpac_decode(uint32_t insn) {
 
     case 0xD6U: {
         // 2. RETAA/B, BRAAZ/BZ, BLRAAZ/BZ, ERETAA/B
-        if (insn == 0xD65F0BFFU) { d.op = SWPAC_OP_RETAA; d.key = SWPAC_KEY_IA; d.rn = 30U; d.rm = 31U; return d; }
-        if (insn == 0xD65F0FFFU) { d.op = SWPAC_OP_RETAB; d.key = SWPAC_KEY_IB; d.rn = 30U; d.rm = 31U; return d; }
-        if ((insn & 0xFFDFF81FU) == 0xD61F081FU) {
+        if (swpac_is_authenticated_return(insn)) {
+            const int is_b = (insn >> 10) & 1U;
+            d.op = is_b ? SWPAC_OP_RETAB : SWPAC_OP_RETAA;
+            d.key = is_b ? SWPAC_KEY_IB : SWPAC_KEY_IA;
+            d.rn = 30U;
+            return d;
+        }
+        if (swpac_is_branch_zero_modifier(insn)) {
             uint32_t link = (insn >> 21) & 1U;
             uint32_t is_b = (insn >> 10) & 1U;
             d.op       = link ? (is_b ? SWPAC_OP_BLRABZ : SWPAC_OP_BLRAAZ)
@@ -254,7 +274,7 @@ static inline struct swpac_decoded swpac_decode(uint32_t insn) {
 
     case 0xD7U: {
         // 3. BRAA/B, BLRAA/B
-        if ((insn & 0xFFDFF800U) == 0xD71F0800U) {
+        if (swpac_is_branch_register_modifier(insn)) {
             uint32_t link = (insn >> 21) & 1U;
             uint32_t is_b = (insn >> 10) & 1U;
             d.op  = link ? (is_b ? SWPAC_OP_BLRAB : SWPAC_OP_BLRAA)
@@ -329,6 +349,11 @@ static inline struct swpac_decoded swpac_decode(uint32_t insn) {
     case 0x1EU: {
         if ((insn & 0xFFFFFC00U) == 0x1E7E0000U) {
             d.op = SWPAC_OP_FJCVTZS;
+        } else if ((insn & 0xFFBE7C00U) == 0x1E284000U) {
+            d.op   = SWPAC_OP_FRINTTS;
+            d.aux0 = (uint8_t)((insn >> 22) & 1U);    // 1 = D, 0 = S
+            d.aux1 = (uint8_t)((insn >> 16) & 1U);    // 1 = FRINT64x, 0 = FRINT32x
+            d.aux2 = (uint8_t)((insn >> 15) & 1U);    // 1 = X (current rounding mode), 0 = Z (toward zero)
         }
         return d;
     }
@@ -464,10 +489,10 @@ static inline int swpac_op_is_neon_crypto(enum swpac_op op) {
 static inline int swpac_op_patchable(enum swpac_op op) {
     switch (op) {
     case SWPAC_OP_NONE:
-    case SWPAC_OP_PACGA:
     case SWPAC_OP_ERETAA:
     case SWPAC_OP_ERETAB:
     case SWPAC_OP_FJCVTZS:
+    case SWPAC_OP_FRINTTS:
     case SWPAC_OP_FCADD:
     case SWPAC_OP_FCMLA_VEC:
     case SWPAC_OP_FCMLA_IDX:
@@ -976,6 +1001,30 @@ static inline void swpac_fjcvtzs(uint64_t dn_bits, uint32_t *out_w, uint32_t *ou
     *out_z = (!has_frac && in_range) ? 1U : 0U;
 }
 
+// ---- Pure-Integer FRINT32Z/X and FRINT64Z/X on a double (ARM DDI 0487 FPRoundIntN) ----
+// NaN, infinity and results outside the signed 32- or 64-bit range give the most negative integer of that size. Zero results keep
+// the sign. X rounds to nearest, ties to even: the mode every macOS process starts with; another FPCR.RMode is not honoured.
+// FPSR's cumulative flags are not set, as in the rest of this file.
+static inline uint64_t swpac_frintts(uint64_t bits, unsigned to64, unsigned nearest) {
+    const uint64_t sign = bits & 0x8000000000000000ULL;
+    const uint64_t lowest = to64 ? 0xC3E0000000000000ULL : 0xC1E0000000000000ULL;   // -2^63, -2^31
+    const int32_t top = to64 ? 63 : 31;
+    const int32_t exp = (int32_t)((bits >> 52) & 0x7FFU) - 1023;
+    uint64_t mag = bits ^ sign;
+    if (exp >= top) return (sign && mag == (lowest & ~0x8000000000000000ULL)) ? bits : lowest;
+    if (exp < 0) return (nearest && mag > 0x3FE0000000000000ULL) ? (sign | 0x3FF0000000000000ULL) : sign;
+    if (exp < 52) {
+        const uint64_t unit = 1ULL << (52 - exp), low = mag & (unit - 1ULL);
+        mag -= low;
+        // Adding one unit carries into the exponent correctly when the mantissa overflows. For exp 0 the integer's lowest bit is the
+        // implicit one, so 1.5 is odd and rounds up.
+        const unsigned odd = exp == 0 ? 1U : (unsigned)((mag & unit) != 0ULL);
+        if (nearest && (low > unit / 2U || (low == unit / 2U && odd))) mag += unit;
+        if ((int32_t)(mag >> 52) - 1023 >= top && !(sign && mag == (lowest & ~0x8000000000000000ULL))) return lowest;
+    }
+    return sign | mag;
+}
+
 // ---- Pure-Integer Vector Element Helpers for FEAT_FCMA (FCADD / FCMLA) ----
 static inline uint64_t swpac_vec_get_f64(const uint64_t v[2], uint8_t sz, unsigned idx) {
     if (sz == 1U) {
@@ -1329,7 +1378,11 @@ static inline void swpac_emulate_decoded(struct swpac_cpu_state *st,
         uint64_t mod  = swpac_read_gpr_sp(st, d.rm);
         uint64_t klo  = cfg ? cfg->keys[SWPAC_KEY_GA].lo : 0ULL;
         uint64_t khi  = cfg ? cfg->keys[SWPAC_KEY_GA].hi : 0ULL;
-        uint64_t mac  = swpac_qarma64(data, mod, klo, khi) & 0xFFFFFFFF00000000ULL;
+        // pipa: in canonical mode an EL0 PACGA is the single instruction the patcher writes over it (LSL Xd, Xn, #32),
+        // so a value signed by an emulated site verifies at a rewritten one. Low half zero, as on hardware. No integrity.
+        uint64_t mac  = (cfg && cfg->mode == SWPAC_MODE_CANONICAL && !st->is_el1)
+                            ? data << 32
+                            : swpac_qarma64(data, mod, klo, khi) & 0xFFFFFFFF00000000ULL;
         swpac_write_gpr_xzr(st, d.rd, mac);
         st->pc += 4ULL;
         res->status = SWPAC_RES_OK;
@@ -1417,6 +1470,17 @@ static inline void swpac_emulate_decoded(struct swpac_cpu_state *st,
         swpac_fjcvtzs(dn_bits, &w, &z);
         swpac_write_gpr_xzr(st, d.rd, (uint64_t)w);
         st->cpsr = (st->cpsr & ~SWPAC_PSR_NZCV_MASK) | (z ? SWPAC_PSR_Z_BIT : 0U);
+        st->pc += 4ULL;
+        res->status = SWPAC_RES_OK;
+        return;
+    }
+
+    case SWPAC_OP_FRINTTS: {
+        uint64_t q[2] = { 0ULL, 0ULL };
+        if (!mem || !mem->read_fp64 || !mem->write_vec128 || mem->read_fp64(mem->ctx, d.rn, &q[0]) != 0) { res->status = SWPAC_RES_FP_FAULT; return; }
+        q[0] = d.aux0 ? swpac_frintts(q[0], d.aux1, d.aux2)
+                      : (uint64_t)swpac_f64_to_f32(swpac_frintts(swpac_f32_to_f64((uint32_t)q[0]), d.aux1, d.aux2));
+        if (mem->write_vec128(mem->ctx, d.rd, q) != 0) { res->status = SWPAC_RES_FP_FAULT; return; }
         st->pc += 4ULL;
         res->status = SWPAC_RES_OK;
         return;
