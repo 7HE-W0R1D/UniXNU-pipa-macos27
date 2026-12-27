@@ -32,6 +32,10 @@ char native_buttons_row[120];
 volatile uint32_t native_buttons_changes, native_buttons_mask;
 volatile int native_buttons_error;
 
+// PipaPlatformSleep.cpp: set when the power key woke the system from platform sleep; that press and its release are not reported
+// (macOS would take the press as a request to sleep again). Cleared once the key reads released.
+extern volatile int pipa_buttons_swallow_power __attribute__((weak_import));
+
 static void (*volatile sink)(void *, uint32_t);
 static void *volatile sink_context;
 
@@ -65,6 +69,39 @@ static int read8(volatile uint32_t *observer, uint8_t address, uint8_t *value) {
         }
     }
     return 1;
+}
+
+// The PM8150's real-time clock (sm8250's pm8150.dtsi rtc@6000, Linux rtc-pm8xxx.c pm8941_regs: time at 0x6048, four bytes, low first):
+// seconds that run on through restarts and power-off while the battery has charge. Nobody sets it here or on Android, which keeps an offset
+// beside it, so UTC = counter + a constant of this tablet: boot argument pipa-rtc=<that constant>. Only read, never written.
+#define RTC_PPID 0x060u
+#define RTC_READ 0x48u
+static volatile uint32_t *rtc_observer;
+int pipa_rtc_seconds(uint32_t *seconds) {
+    if (!rtc_observer) {
+        volatile uint32_t *core = (volatile uint32_t *)(uintptr_t)ml_io_map(SPMI_CORE, 0x2000);
+        if (!core) return -1;
+        const uint32_t version = core[0], apids = core[1] & 0x7FF;
+        if (version < 0x50000000u || version >= 0x70000000u || !apids || apids > SPMI_MAX_APIDS) return -2;
+        rtc_observer = observer_for(core, apids, RTC_PPID);
+        if (!rtc_observer) return -3;
+    }
+    for (unsigned tries = 0; tries < 4; ++tries) {
+        uint8_t b[4], again;
+        for (unsigned i = 0; i < 4; ++i) if (read8(rtc_observer, (uint8_t)(RTC_READ + i), &b[i])) return -4;
+        if (read8(rtc_observer, RTC_READ, &again)) return -4;
+        if (again < b[0]) continue;     // the low byte wrapped: the others may be from before
+        *seconds = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+        return 0;
+    }
+    return -5;
+}
+uint64_t pipa_rtc_boot;     // what the calendar started from, 0: the build date
+int armdt_board_boot_clock(uint64_t *seconds) {
+    uint32_t base = 0, now = 0;
+    if (!PE_parse_boot_argn("pipa-rtc", &base, sizeof base) || !base || pipa_rtc_seconds(&now)) return -1;
+    *seconds = pipa_rtc_boot = (uint64_t)base + now;
+    return 0;
 }
 
 static void buttons_thread(void *parameter, int wait_result) {
@@ -108,10 +145,13 @@ static void buttons_thread(void *parameter, int wait_result) {
             native_buttons_changes = native_buttons_changes + 1;
         }
         if (read8(pon, BTN_RT_STS, &pon_sts) || read8(gpio, BTN_RT_STS, &gpio_sts)) {++errors; continue;}
+        const int swallow = &pipa_buttons_swallow_power && pipa_buttons_swallow_power;
+        if (swallow && !(pon_sts & BTN_PON_KPDPWR) && !(d.stable & BTN_POWER)) pipa_buttons_swallow_power = 0;
         if (!buttons_debounce_step(&d, buttons_mask(pon_sts, gpio_sts), 2)) continue;
         native_buttons_mask = d.stable;
+        const uint32_t report = swallow ? (d.stable & ~BTN_POWER) : d.stable;
         void (*callback)(void *, uint32_t) = __atomic_load_n(&sink, __ATOMIC_ACQUIRE);
-        if (callback) callback(__atomic_load_n(&sink_context, __ATOMIC_ACQUIRE), d.stable);
+        if (callback) callback(__atomic_load_n(&sink_context, __ATOMIC_ACQUIRE), report);
         snprintf(native_buttons_row, sizeof native_buttons_row, "keys %s%s%s(mask %x)%s, pon %02x gpio6 %02x, read errors %u",
                  (d.stable & BTN_POWER) ? "power " : "", (d.stable & BTN_VOLUME_UP) ? "volume-up " : "",
                  (d.stable & BTN_VOLUME_DOWN) ? "volume-down " : "", d.stable, callback ? "" : " no sink", pon_sts, gpio_sts, errors);

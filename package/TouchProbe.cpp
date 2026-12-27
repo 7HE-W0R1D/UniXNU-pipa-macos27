@@ -26,6 +26,7 @@ extern "C" void native_pen_frame(const uint8_t *, size_t, uint32_t, uint32_t) __
 extern "C" {
 #include "GeniSpi.h"
 #include "NvtProtocol.h"
+#include "TouchArbiter.h"
 #include "TouchBoard.h"
 #include "SmmuBypass.h"
 extern const uint8_t native_touch_firmware[] __attribute__((weak_import));
@@ -35,6 +36,8 @@ extern volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_
 extern volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
 void native_touch_published(void);
 }
+extern "C" void pipa_lag_note(unsigned kind, int x, int y) __attribute__((weak_import));   // PipaProf.c, kern.pipa_lag
+extern "C" void pipa_apps_smmu_init(void) __attribute__((weak_import));                      // PipaProf.c, kern.pipa_tlb
 
 extern "C" {
 char native_touch_rows[4][120];
@@ -275,6 +278,9 @@ void rows(const Session &s) {
         s.spi.snap_dma_rxin, s.smmuSlot, s.smmuBank, s.smmuErr, (unsigned long long)s.dmaPhys);
 }
 
+}
+extern "C" {volatile uint32_t pipa_touch_every_us = 0, pipa_touch_held = 0, pipa_touch_align = 3000;}   // PipaProf.c
+namespace {
 struct Stroke {int id, x0, y0, x1, y1, frames; uint32_t t0;};
 Stroke strokes[NVT_POINT_SLOTS];
 unsigned strokeCount;
@@ -312,7 +318,8 @@ void trackStrokes(unsigned count, const int *ids, const int *xs, const int *ys) 
 // The finger set in the digitizer's units (x 0..30480 across the firmware's x range, y 0..20320 across its y range), under the
 // sequence lock TouchState.cpp describes, then the HID input's notification. Whether the firmware's axes match the panel's
 // (orientation, mirroring) is for the first strokes on the tablet to show (native_touch_strokes).
-void publish(unsigned count, const nvt_point *p, const nvt_fw_info &info) {
+IOLock *gTouchLock;
+void publishNow(unsigned count, const nvt_point *p, const nvt_fw_info &info) {
     int ids[NVT_POINT_SLOTS], xs[NVT_POINT_SLOTS], ys[NVT_POINT_SLOTS];
     const unsigned xmax = info.abs_x_max ? info.abs_x_max : 1, ymax = info.abs_y_max ? info.abs_y_max : 1;
     for (unsigned i = 0; i < count && i < NVT_POINT_SLOTS; ++i) {
@@ -329,6 +336,108 @@ void publish(unsigned count, const nvt_point *p, const nvt_fw_info &info) {
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_seq = native_touch_seq + 1;
     native_touch_published();
+}
+
+// Fewer reports for moving fingers (kern.pipa_touch_every_us, 0 = every report). WindowServer's main thread needs about 6 ms for each
+// report (macOS's system gesture recognition, device-measured 2026-12-26), so a report every 8-9 ms keeps it two thirds busy and frames
+// come late. While the same fingers stay down, a report sooner than this after the last one is held; the newest held one goes out before
+// a finger is added or lifted, so no position is lost. Fingers down, up or changed are never held. Callers hold gTouchLock.
+//
+// kern.pipa_touch_align = 1, or a wait of 2..16000 us after the hand-over, delivers in step with the frames instead: WindowServer cannot start a frame while it works on a report (about
+// 8 ms), and a report 2-3 ms before a start made that frame late (device-measured, every late start in a trace). While frames flow, a
+// report of moving fingers waits for the next frame's hand-over (pipa_touch_frame, from LegacyDisplayProbe.cpp) and goes out then, one per
+// frame, with the position the fingers had 5 ms before, taken between the two newest samples (so 8-9 ms samples give even steps on 16.7
+// ms frames). Without a frame for 25 ms it goes out as it comes.
+struct HeldReport {
+    nvt_point p[NVT_POINT_SLOTS], before[NVT_POINT_SLOTS];
+    unsigned count;
+    bool held, hasBefore;
+    uint64_t sentUs, atUs, beforeUs;
+    nvt_fw_info info;
+};
+HeldReport gHeld;
+volatile uint64_t gFrameUs;
+thread_call_t gReleaseCall;
+constexpr uint64_t kResampleUs = 5000;
+uint64_t touchUs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000;
+}
+void sendResampled(uint64_t now) {   // gTouchLock held
+    nvt_point out[NVT_POINT_SLOTS];
+    const uint64_t want = now - kResampleUs;
+    const bool between = gHeld.hasBefore && gHeld.atUs > gHeld.beforeUs && want < gHeld.atUs;
+    for (unsigned i = 0; i < gHeld.count; ++i) {
+        out[i] = gHeld.p[i];
+        if (!between) continue;
+        const int64_t span = int64_t(gHeld.atUs - gHeld.beforeUs), at = want > gHeld.beforeUs ? int64_t(want - gHeld.beforeUs) : 0;
+        out[i].x = static_cast<uint16_t>(gHeld.before[i].x + (int64_t(gHeld.p[i].x) - gHeld.before[i].x) * at / span);
+        out[i].y = static_cast<uint16_t>(gHeld.before[i].y + (int64_t(gHeld.p[i].y) - gHeld.before[i].y) * at / span);
+    }
+    gHeld.held = false; gHeld.sentUs = now;
+    if (&pipa_lag_note) pipa_lag_note(3, out[0].x, out[0].y);
+    publishNow(gHeld.count, out, gHeld.info);
+}
+// Reports only ever set off by frames could lock into a slow rhythm: a late frame made the next report late, and that the next frame (a
+// steady 25 ms, device-measured). So the next one also goes out by itself a frame's time after the last.
+constexpr uint64_t kReportEveryUs = 16700, kReportLeastUs = 12000;
+void releaseAt(uint64_t us) {
+    const uint64_t now = touchUs();
+    uint64_t span = 0;
+    nanoseconds_to_absolutetime((us > now ? us - now : 0) * 1000, &span);
+    thread_call_enter_delayed(gReleaseCall, mach_absolute_time() + span);
+}
+void releaseHeld(thread_call_param_t, thread_call_param_t) {
+    if (!gTouchLock) return;
+    IOLockLock(gTouchLock);
+    if (gHeld.held) {
+        const uint64_t now = touchUs();
+        sendResampled(now);
+        if (pipa_touch_align > 1) releaseAt(now + kReportEveryUs);
+    }
+    IOLockUnlock(gTouchLock);
+}
+void publish(unsigned count, const nvt_point *p, const nvt_fw_info &info) {
+    if (&pipa_lag_note) pipa_lag_note(count ? 1 : 2, count ? p[0].x : 0, count ? p[0].y : 0);
+    if (count > NVT_POINT_SLOTS) count = NVT_POINT_SLOTS;
+    const uint64_t now = touchUs();
+    bool same = count && count == gHeld.count;
+    for (unsigned i = 0; i < count && same; ++i) same = p[i].id == gHeld.p[i].id;
+    if (same && pipa_touch_every_us && now - gHeld.sentUs < pipa_touch_every_us) {
+        for (unsigned i = 0; i < count; ++i) gHeld.p[i] = p[i];
+        gHeld.held = true;
+        pipa_touch_held = pipa_touch_held + 1;
+        return;
+    }
+    const uint64_t frame = gFrameUs;
+    if (same && pipa_touch_align && gReleaseCall && now - frame < 25000 && now - gHeld.sentUs < 25000) {
+        for (unsigned i = 0; i < count; ++i) {gHeld.before[i] = gHeld.p[i]; gHeld.p[i] = p[i];}
+        gHeld.beforeUs = gHeld.atUs; gHeld.atUs = now; gHeld.hasBefore = true; gHeld.held = true; gHeld.info = info;
+        pipa_touch_held = pipa_touch_held + 1;
+        return;
+    }
+    if (!same && gHeld.held) publishNow(gHeld.count, gHeld.p, info);
+    for (unsigned i = 0; i < count; ++i) gHeld.p[i] = p[i];
+    gHeld.count = count; gHeld.held = false; gHeld.hasBefore = false; gHeld.sentUs = gHeld.atUs = now;
+    publishNow(count, p, info);
+}
+
+// The controller's thread and scripted strokes report through these two, one at a time (TouchArbiter.h). The lock exists before gAutoReady.
+touch_arbiter gArbiter;
+void publishReal(unsigned count, const nvt_point *p, const nvt_fw_info &info) {
+    if (gTouchLock) IOLockLock(gTouchLock);
+    if (touch_arbiter_real(&gArbiter, count)) publish(0, nullptr, info);
+    publish(count, p, info);
+    if (gTouchLock) IOLockUnlock(gTouchLock);
+}
+bool publishScript(bool first, unsigned count, const nvt_point *p, const nvt_fw_info &info) {
+    if (!gTouchLock) return false;
+    IOLockLock(gTouchLock);
+    const bool send = touch_arbiter_script(&gArbiter, first, count) != 0;
+    if (send) publish(count, p, info);
+    IOLockUnlock(gTouchLock);
+    return send;
 }
 
 bool snapshot(Session &s) {
@@ -484,6 +593,17 @@ bool attention(Session &s) {
 static nvt_fw_info gAutoInfo;
 static volatile bool gAutoReady;
 
+static volatile bool gSleepWanted, gSlept;
+static volatile int gSleepRc, gResumeRc;
+// Called by PipaPlatformSleep.cpp in thread context: down before the panel is switched off, up once it is on again.
+extern "C" int pipa_touch_sleep(int down) {
+    if (!gAutoReady) return -1;
+    gSleepWanted = down != 0;
+    for (unsigned i = 0; i < 300 && gSlept != (down != 0); ++i) IOSleep(10);
+    if (gSlept != (down != 0)) return -2;
+    return down ? gSleepRc : gResumeRc;
+}
+
 static void touchThread(void *, wait_result_t) {
     Session *s = static_cast<Session *>(IOMallocType(Session));
     if (!s) {fail(0, -12); return;}
@@ -562,11 +682,28 @@ static void touchThread(void *, wait_result_t) {
         armAttention(*s);
         mark(*s, 11);
         gAutoInfo = s->info;
+        if (!gTouchLock) gTouchLock = IOLockAlloc();
+        __asm__ volatile("dmb ish" ::: "memory");
         gAutoReady = true;
         uint8_t data[NVT_POINT_DATA_LEN];
         unsigned sinceRead = 0, pass = 0, published = 0;
         unsigned wdt = 0;
         for (;;) {
+            if (gSleepWanted) {
+                gSleepRc = nvt_write_byte(&s->chip, s->chip.map->event_buf + NVT_EVENT_HOST_CMD, 0x11);
+                IOLog("PipaTouch: deep sleep, rc %d\n", gSleepRc);
+                gSlept = true;
+                while (gSleepWanted) IOSleep(20);
+                int rc = nvt_download_firmware(&s->chip, &fw);
+                if (!rc) rc = nvt_start_reports(&s->chip, &s->info);
+                armAttention(*s);
+                if (published) publishReal(0, nullptr, s->info);
+                published = 0;
+                gResumeRc = rc;
+                IOLog("PipaTouch: awake again, rc %d\n", rc);
+                gSlept = false;
+                continue;
+            }
             // The rows about every half second, whatever the reports do (the log copies them every 10 s).
             if (++pass % 250 == 0) rows(*s);
             native_touch_loop_step = 1;
@@ -611,7 +748,7 @@ static void touchThread(void *, wait_result_t) {
             if (n) {native_touch_last_x = pts[0].x; native_touch_last_y = pts[0].y;}
             native_touch_loop_step = 5;
             // An empty report only once after the last finger lifted: the reads without an edge return empty reports too.
-            if (n || published) publish(n, pts, s->info);
+            if (n || published) publishReal(n, pts, s->info);
             published = n;
         }
     } while (0);
@@ -634,10 +771,10 @@ static void autoTouchThread(void *arg, wait_result_t) {
     // From the panel's last rows, where NativeHidInput marks the contact as an edge one (SpringBoard's home gesture needs it).
     for (int step = 0; step <= 25; ++step) {
         const nvt_point p = {9, 1, static_cast<uint16_t>(w / 2), static_cast<uint16_t>(h - h / 300 - (h * 55 / 100) * step / 25), 8, 50};
-        publish(1, &p, gAutoInfo);
+        if (!publishScript(!step, 1, &p, gAutoInfo)) break;
         IOSleep(10);
     }
-    publish(0, nullptr, gAutoInfo);
+    (void)publishScript(false, 0, nullptr, gAutoInfo);
     // With 5 s after the unlock some rounds' strokes alternated between the first page and the Today view instead of the first and
     // second pages (frame buffer pictures, 2026-10-24), presumably because the first page turn (right to left) came too early: 10 s.
     IOSleep(10000);
@@ -645,13 +782,25 @@ static void autoTouchThread(void *arg, wait_result_t) {
         const int from = (i & 1) ? w / 5 : w * 4 / 5, to = (i & 1) ? w * 4 / 5 : w / 5;
         for (int step = 0; step <= 30; ++step) {
             const nvt_point p = {9, 1, static_cast<uint16_t>(from + (to - from) * step / 30), static_cast<uint16_t>(h / 2), 8, 50};
-            publish(1, &p, gAutoInfo);
+            if (!publishScript(!step, 1, &p, gAutoInfo)) break;
             IOSleep(10);
         }
-        publish(0, nullptr, gAutoInfo);
+        (void)publishScript(false, 0, nullptr, gAutoInfo);
         native_touch_auto_done = i + 1;
         IOSleep(1500);
     }
+}
+
+// A frame was handed over (LegacyDisplayProbe.cpp, on the display's work loop): the held report goes out from a thread call.
+extern "C" void pipa_touch_frame(void) {
+    gFrameUs = touchUs();
+    const uint32_t wait = pipa_touch_align;
+    if (!wait || !gReleaseCall) return;
+    // With a wait, the report that comes meanwhile goes out too, so the call is set for every frame while a finger is down.
+    if (wait == 1) {if (gHeld.held) thread_call_enter(gReleaseCall); return;}
+    if (!gHeld.count) return;
+    const uint64_t due = gFrameUs + wait, least = gHeld.sentUs + kReportLeastUs;
+    releaseAt(due > least ? due : least);
 }
 
 extern "C" void native_touch_probe(void) {
@@ -660,6 +809,8 @@ extern "C" void native_touch_probe(void) {
     unsigned stage = value & 0xff;
     if (stage > 5) stage = 5;
     native_touch_stage_req = stage;
+    gReleaseCall = thread_call_allocate_with_priority(releaseHeld, nullptr, THREAD_CALL_PRIORITY_KERNEL_HIGH);
+    if (&pipa_apps_smmu_init) pipa_apps_smmu_init();
     thread_t thread = nullptr;
     if (kernel_thread_start(touchThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else native_touch_error = -12;
@@ -682,9 +833,8 @@ extern "C" int pipa_touch_play(int x0, int y0, int x1, int y1, int hold_ms, int 
         const int d = steps ? steps : 1;
         const nvt_point p = {9, 1, static_cast<uint16_t>((x0 + (x1 - x0) * step / d) * w / 1000),
                              static_cast<uint16_t>((y0 + (y1 - y0) * step / d) * h / 1000), 8, 50};
-        publish(1, &p, gAutoInfo);
+        if (!publishScript(!step, 1, &p, gAutoInfo)) return -3;   // a real finger is down
         IOSleep(step ? 8 : (hold_ms > 8 ? hold_ms : 8));
     }
-    publish(0, nullptr, gAutoInfo);
-    return 0;
+    return publishScript(false, 0, nullptr, gAutoInfo) ? 0 : -3;
 }

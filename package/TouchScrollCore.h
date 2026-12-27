@@ -31,6 +31,7 @@ struct ts_core {
     unsigned click_ticks;       // a tap's button is down; release it when this reaches zero
     struct ts_run hrun, vrun;
     int scale;                  // percent, 100 = the content follows the finger
+    int rot;                    // display rotation in degrees (0, 90, 180, 270): finger units are the panel's, wheel and pan the screen's
 };
 
 struct ts_out { int press, release, move, wheel, pan; };
@@ -125,8 +126,13 @@ static inline void ts_tick(struct ts_core *s, struct ts_out *o) {
         s->vy = s->vy * 31 / 32;
         if (ts_abs(s->vx) < 128 && ts_abs(s->vy) < 128) s->vx = s->vy = 0;
     }
-    o->pan = ts_boost(ts_counts(dx * s->scale / 100, &s->rx), &s->hrun);
-    o->wheel = -ts_boost(ts_counts(dy * s->scale / 100, &s->ry), &s->vrun);
+    // Panel to screen: at 270 degrees screen right is panel +y and screen down panel -x (measured 2026-12-14), at 90 the reverse.
+    int hx = dx, vy = dy;
+    if (s->rot == 90) { hx = -dy; vy = dx; }
+    else if (s->rot == 180) { hx = -dx; vy = -dy; }
+    else if (s->rot == 270) { hx = dy; vy = -dx; }
+    o->pan = ts_boost(ts_counts(hx * s->scale / 100, &s->rx), &s->hrun);
+    o->wheel = -ts_boost(ts_counts(vy * s->scale / 100, &s->ry), &s->vrun);
 }
 
 static inline int ts_active(const struct ts_core *s) {

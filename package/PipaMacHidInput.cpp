@@ -18,6 +18,9 @@
 extern "C" void native_hid_input_observed(unsigned, int);
 extern "C" void native_touch_set_sink(void (*)(void *), void *) __attribute__((weak_import));
 extern "C" void native_buttons_set_sink(void (*)(void *, uint32_t), void *) __attribute__((weak_import));
+// Set by LegacyDisplayProbe.cpp while display sleep has the panel dark: touch and pen post nothing (buttons still do, to wake it).
+extern "C" volatile uint32_t pipa_panel_dark __attribute__((weak_import));
+static inline bool panelDark(void) { return &pipa_panel_dark && pipa_panel_dark; }
 extern "C" {
 extern volatile uint32_t native_legacy_transfer_calls;
 extern volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
@@ -155,6 +158,8 @@ static const unsigned char kPenDescriptor[] = {
     0xc0, 0xc0
 };
 
+extern "C" volatile uint32_t native_legacy_dest_rect[5] __attribute__((weak_import));   // UniXNU NativeLegacyDisplay.cpp
+
 static unsigned nativeInputMode(void) {
     unsigned input = 0;
     return PE_parse_boot_argn("offline-hid-input", &input, sizeof(input)) ? input : 0;
@@ -162,7 +167,45 @@ static unsigned nativeInputMode(void) {
 static bool nativeTouchRequested(void) { const unsigned mode = nativeInputMode(); return mode == 2 || mode == 3; }
 static bool nativePenRequested(void) { return nativeInputMode() == 3; }
 
+// Ambient light sensor (third role of this class): the HID sensor-usages device that Apple's AppleHIDALSService kext and its hidd
+// plug-in accept (they match page 0x20, usage 0x41, vendor 0x05ac). The plug-in reads the illuminance input (0x4d1) and, once, the
+// connection type features (0x830 integrated, 0x831 attached, 0x832 external; nonzero = selected): integrated makes the service
+// "Built-In", which is what CoreBrightness pairs with the built-in panel. CoreBrightness sets the report interval to 0 when the screen goes
+// off and to 200 ms when it comes on; if the latter fails (no 0x30e feature) it gets no more events. The
+// plug-in only sees elements with the report ID of the illuminance, so everything is in report 1. Illuminance is in 1/100 lux on the wire; physical range in lux.
+static const unsigned char kAlsDescriptor[] = {
+    0x05, 0x20,                    // Usage Page (Sensor)
+    0x09, 0x41,                    // Usage (Light: Ambient Light)
+    0xa1, 0x01,                    // Collection (Application)
+    0x85, 0x01,                    //   Report ID (1)
+    0x15, 0x00, 0x25, 0x01,        //   Logical 0..1
+    0x35, 0x00, 0x45, 0x01,        //   Physical 0..1
+    0x75, 0x08, 0x95, 0x01,        //   8 bits, one each
+    0x0a, 0x30, 0x08, 0xb1, 0x02,  //   Feature: Connection Type, integrated
+    0x0a, 0x51, 0x08, 0xb1, 0x02,  //   Feature: Power State, D0 full power
+    0x0a, 0xd1, 0x04,              //   Usage (Data Field: Illuminance)
+    0x17, 0x00, 0x00, 0x00, 0x00,  //   Logical Minimum (0)
+    0x27, 0x80, 0x96, 0x98, 0x00,  //   Logical Maximum (10000000)
+    0x37, 0x00, 0x00, 0x00, 0x00,  //   Physical Minimum (0)
+    0x47, 0xa0, 0x86, 0x01, 0x00,  //   Physical Maximum (100000)
+    0x55, 0x00,                    //   Unit Exponent (0)
+    0x75, 0x20, 0x95, 0x01,        //   32 bits
+    0x81, 0x02,                    //   Input (Data, Var, Abs)
+    0x0a, 0x0e, 0x03,              //   Usage (Property: Report Interval), milliseconds
+    0x27, 0x60, 0xea, 0x00, 0x00,  //   Logical Maximum (60000)
+    0x47, 0x60, 0xea, 0x00, 0x00,  //   Physical Maximum (60000)
+    0xb1, 0x02,                    //   Feature (Data, Var, Abs)
+    0xc0,                          // End Collection
+};
+static const uint32_t kAlsMaxCentilux = 10000000u;
+
 class PipaMacHidInput;
+static PipaMacHidInput *volatile gAls;
+extern "C" {
+volatile uint32_t pipa_als_centilux;        // the latest value, also what a GetReport returns
+volatile uint32_t pipa_als_posts;           // values given to the HID system
+volatile uint32_t pipa_als_interval = 200;  // ms, as macOS last set it; 0 while the screen is off: nobody wants readings then
+}
 static PipaMacHidInput *gPenTarget;
 static PipaMacHidInput *volatile gStylus;   // the pen device, once its event service is tied to the panel
 static volatile bool gPenInRange;       // fingers are ignored while the pen is near, by either device
@@ -204,15 +247,19 @@ class PipaMacHidInput : public IOHIDDevice {
     // Native touch screen role: this object carries only the digitizer.
     bool touchRole = false;
     bool penRole = false;       // likewise, only the stylus
+    bool alsRole = false;       // likewise, only the ambient light sensor
+    uint8_t alsPower = 1;
     int prevIds[TOUCH_FINGERS] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
     uint16_t prevX[TOUCH_FINGERS] = {}, prevY[TOUCH_FINGERS] = {};
 
     // WindowServer hit-tests a touch only if its event service names a display: BKIOHIDService reads "displayUUID" once, when it first
     // sees the service (perf29: "targetIDAtScreenLocation: null displayUUID" on every tap). Properties of this device are not visible
-    // there, so the name goes on the event service itself, looked for every 20 ms so that it is in place before the service registers.
+    // there, so the name goes on the event service itself: from the publish notification, which runs before any client can see the service.
+    // The 20 ms search alone lost that race once (2026-12-25: touch dead until the next restart); it stays as a second way.
     // The value is the one WindowServer gives the internal panel (com.apple.windowserver.displays.plist on the test Data store).
     static constexpr const char *kPanelUUID = "5FD4E93C-DF05-537D-9E08-44E95FB34827";
     IOTimerEventSource *screenTimer = nullptr;
+    IONotifier *screenNotifier = nullptr;
     unsigned screenTries = 0;
 
     static IORegistryEntry *eventService(IORegistryEntry *parent, unsigned depth) {
@@ -226,6 +273,16 @@ class PipaMacHidInput : public IOHIDDevice {
         }
         OSSafeReleaseNULL(it);
         return found;
+    }
+
+    static bool screenPublished(void *target, void *, IOService *service, IONotifier *) {
+        IOService *at = service;
+        for (unsigned depth = 0; at && depth < 6 && at != target; ++depth) at = at->getProvider();
+        if (at && at == target) {
+            service->setProperty("displayUUID", kPanelUUID);
+            IOLog("PipaTouch: event service tied to the panel as it was published\n");
+        }
+        return true;
     }
 
     static void screenTick(OSObject *owner, IOTimerEventSource *timer) {
@@ -269,7 +326,9 @@ class PipaMacHidInput : public IOHIDDevice {
             f[2] = static_cast<unsigned char>(x); f[3] = static_cast<unsigned char>(x >> 8);
             f[4] = static_cast<unsigned char>(y); f[5] = static_cast<unsigned char>(y >> 8);
         };
-        for (unsigned i = 0; i < count; ++i) put(true, ids[i], scaleCoord(xs[i], 30480), scaleCoord(ys[i], 20320));
+        uint16_t hx[TOUCH_FINGERS], hy[TOUCH_FINGERS];
+        for (unsigned i = 0; i < count; ++i) screenMap(xs[i], ys[i], hx[i], hy[i]);
+        for (unsigned i = 0; i < count; ++i) put(true, ids[i], hx[i], hy[i]);
         // A finger that is gone lifts where it was last seen, matched by identifier.
         for (unsigned j = 0; j < TOUCH_FINGERS && slot < TOUCH_FINGERS; ++j) {
             if (prevIds[j] < 0) continue;
@@ -279,7 +338,7 @@ class PipaMacHidInput : public IOHIDDevice {
         }
         for (unsigned j = 0; j < TOUCH_FINGERS; ++j) {
             prevIds[j] = j < count ? ids[j] : -1;
-            if (j < count) { prevX[j] = scaleCoord(xs[j], 30480); prevY[j] = scaleCoord(ys[j], 20320); }
+            if (j < count) { prevX[j] = hx[j]; prevY[j] = hy[j]; }
         }
         if (!slot) return;
         report[1 + TOUCH_FINGERS * 6] = static_cast<unsigned char>(slot);
@@ -294,6 +353,23 @@ class PipaMacHidInput : public IOHIDDevice {
     bool wasDown = false;
     uint16_t lastX = 0;
     uint16_t lastY = 0;
+
+    // Fingers on the touch screen go through macOS's direct-touch mapping, which places the digitizer into the display's second
+    // rectangle (rotated display: 39,116,1722,2755 of 1800x2880, measured 2026-12-14), while the display copy fills the whole panel.
+    // Mapping the finger into that rectangle first makes the two cancel. Panel pixels: x 0..1800 (digitizer x), y 0..2880 (digitizer y).
+    static void screenMap(int xs, int ys, uint16_t &hx, uint16_t &hy) {
+        int x = xs, y = ys;
+        if (&native_legacy_dest_rect && native_legacy_dest_rect[0]) {
+            const int rx = (int)native_legacy_dest_rect[1], ry = (int)native_legacy_dest_rect[2];
+            const int rw = (int)native_legacy_dest_rect[3], rh = (int)native_legacy_dest_rect[4];
+            if (rw > 0 && rh > 0 && rx + rw <= 1800 && ry + rh <= 2880) {
+                x = static_cast<int>((static_cast<int64_t>(rx) * 30480 + static_cast<int64_t>(xs) * rw) / 1800);
+                y = static_cast<int>((static_cast<int64_t>(ry) * 20320 + static_cast<int64_t>(ys) * rh) / 2880);
+            }
+        }
+        hx = scaleCoord(x, 30480);
+        hy = scaleCoord(y, 20320);
+    }
 
     static uint16_t scaleCoord(int value, int maxVal) {
         if (value <= 0) return 0;
@@ -353,8 +429,20 @@ class PipaMacHidInput : public IOHIDDevice {
         self->scrollApply(o);
     }
 
+    // The rotation macOS shows the desktop in. The display's swap requests carry no transform; a rotated desktop only shows as a second
+    // rectangle smaller than the panel (2026-12-12), which does not tell 90 from 270, so the direction comes from pipa-rotation (default
+    // 270, the owner's side).
+    static int displayRotation() {
+        if (!&native_legacy_dest_rect || !native_legacy_dest_rect[0]) return 0;
+        if (native_legacy_dest_rect[3] == 1800 && native_legacy_dest_rect[4] == 2880) return 0;
+        unsigned rot = 270;
+        PE_parse_boot_argn("pipa-rotation", &rot, sizeof(rot));
+        return rot == 90 || rot == 180 ? static_cast<int>(rot) : 270;
+    }
+
     void scrollTouch(unsigned count, const int *ids, const int *xs, const int *ys) {
         ts_out o = {};
+        scroll.rot = displayRotation();
         if (!count) {
             scrollId = -1;
             if (scroll.state != TS_IDLE) ts_touch(&scroll, 0, 0, 0, &o);
@@ -398,6 +486,7 @@ class PipaMacHidInput : public IOHIDDevice {
     bool penSecondary = false;
     bool penNative = false;     // this contact went to the pen device
     bool fingersBlocked = false;
+    bool darkLifted = false;    // display sleep: contacts were already lifted
 
     static IOReturn penAction(OSObject *owner, void *a0, void *a1, void *a2, void *a3) {
         PipaMacHidInput *self = OSDynamicCast(PipaMacHidInput, owner);
@@ -408,6 +497,7 @@ class PipaMacHidInput : public IOHIDDevice {
     }
 
     void penSend(uint16_t x, uint16_t y, uint8_t flags, uint32_t detail) {
+        if (panelDark()) flags = 0;         // as if the pen left: a tip that was down is released once, then nothing is sent
         const bool inRange = flags & 0x20u, tip = inRange && (flags & 0x01u);
         if (inRange && !penInRange) {       // the pen takes over: end what a finger was doing, without a click
             if (scroll.state == TS_DRAG || scroll.click_ticks || wasDown) sendPointerReport(0, lastX, lastY);
@@ -462,6 +552,17 @@ class PipaMacHidInput : public IOHIDDevice {
         __asm__ volatile("dmb ish" ::: "memory");
         if (native_touch_seq != before) return;
         lastSeq = before;
+        if (panelDark()) {                  // lift what was down once, then stay silent so no report counts as user activity
+            if (!darkLifted) {
+                if (touchRole) screenSend(0, ids, xs, ys);
+                else if (scrollTimer) scrollTouch(0, ids, xs, ys);
+                else if (wasDown) { sendPointerReport(0, lastX, lastY); wasDown = false; }
+                darkLifted = true;
+            }
+            fingersBlocked = count > 0;     // a finger still down when the panel lights again is ignored until lifted
+            return;
+        }
+        darkLifted = false;
         if (gPenInRange || fingersBlocked) {
             fingersBlocked = count > 0;
             if (touchRole) screenSend(0, ids, xs, ys);      // lift what was down
@@ -549,6 +650,21 @@ class PipaMacHidInput : public IOHIDDevice {
         self->sendButtonsReport(self->heldMask);  // the window passed without a chord: deliver the press late
     }
 
+    // A Shift tap: user activity for macOS (its idle time, which counts time asleep), after a wake by the power key or the cover,
+    // whose press is not reported (PipaPlatformSleep.cpp). Without it a wake after more than the display-sleep time turned the
+    // display off at once (sleep1, 2026-12-12).
+    static IOReturn activityAction(OSObject *owner, void *, void *, void *, void *) {
+        PipaMacHidInput *self = OSDynamicCast(PipaMacHidInput, owner);
+        if (!self) return kIOReturnSuccess;
+        (void)self->sendKeyboardReport(0x02, 0);   // Left Shift down
+        return self->sendKeyboardReport(0, 0);
+    }
+public:
+    static void userActivity() {
+        PipaMacHidInput *target = gPenTarget;
+        if (target && target->inputLoop) (void)target->inputLoop->runAction(&PipaMacHidInput::activityAction, target);
+    }
+private:
     static IOReturn buttonsAction(OSObject *owner, void *mask, void *, void *, void *) {
         PipaMacHidInput *self = OSDynamicCast(PipaMacHidInput, owner);
         if (!self) return kIOReturnSuccess;
@@ -590,18 +706,64 @@ class PipaMacHidInput : public IOHIDDevice {
         return kIOReturnSuccess;
     }
 
+    static void alsReport(uint8_t report[5]) {
+        const uint32_t v = pipa_als_centilux;
+        report[0] = 1;
+        for (unsigned i = 0; i < 4; ++i) report[1 + i] = static_cast<uint8_t>(v >> (8 * i));
+    }
+    static IOReturn alsAction(OSObject *owner, void *, void *, void *, void *) {
+        PipaMacHidInput *self = OSDynamicCast(PipaMacHidInput, owner);
+        if (!self) return kIOReturnBadArgument;
+        uint8_t report[5];
+        alsReport(report);
+        auto *buffer = IOBufferMemoryDescriptor::withBytes(report, sizeof(report), kIODirectionNone);
+        const IOReturn result = buffer ? self->handleReport(buffer, kIOHIDReportTypeInput, 0) : kIOReturnNoMemory;
+        OSSafeReleaseNULL(buffer);
+        if (!result) pipa_als_posts = pipa_als_posts + 1;
+        return result;
+    }
 public:
+    static void alsPost() {
+        PipaMacHidInput *target = gAls;
+        if (target && target->inputLoop) (void)target->inputLoop->runAction(&PipaMacHidInput::alsAction, target);
+    }
+    OSNumber *newVendorIDNumber() const override { return alsRole ? OSNumber::withNumber(0x05acULL, 32) : nullptr; }
+    OSNumber *newProductIDNumber() const override { return alsRole ? OSNumber::withNumber(0x0870ULL, 32) : nullptr; }
+    IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override {
+        if (!alsRole) return kIOReturnUnsupported;
+        const unsigned id = options & 0xffu;
+        const bool input = type == kIOHIDReportTypeInput;
+        if (!report || id != 1) return kIOReturnBadArgument;
+        if (!input && type != kIOHIDReportTypeFeature) return kIOReturnUnsupported;
+        uint8_t bytes[7] = {1, 1, alsPower};                // feature: integrated, power state, report interval
+        for (unsigned i = 0; i < 4; ++i) bytes[3 + i] = static_cast<uint8_t>(pipa_als_interval >> (8 * i));
+        if (input) alsReport(bytes);
+        const IOByteCount want = input ? 5 : 7;
+        if (report->getLength() < want) return kIOReturnNoSpace;
+        return report->writeBytes(0, bytes, want) == want ? kIOReturnSuccess : kIOReturnIOError;
+    }
+    IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override {
+        if (!alsRole || type != kIOHIDReportTypeFeature) return kIOReturnUnsupported;
+        uint8_t bytes[7] = {};
+        if (!report || (options & 0xffu) != 1 || report->readBytes(0, bytes, 7) != 7) return kIOReturnBadArgument;
+        alsPower = bytes[2];
+        pipa_als_interval = bytes[3] | uint32_t(bytes[4]) << 8 | uint32_t(bytes[5]) << 16 | uint32_t(bytes[6]) << 24;
+        return kIOReturnSuccess;
+    }
     IOWorkLoop *getWorkLoop() const override { return inputLoop; }
     OSString *newTransportString() const override { return OSString::withCString("SPI"); }
     OSString *newProductString() const override {
+        if (alsRole) return OSString::withCString("Xiaomi Pad 6 Ambient Light Sensor");
         return OSString::withCString(penRole ? "Xiaomi Pad 6 Pen" : touchRole ? "Xiaomi Pad 6 Touch Screen" : "Xiaomi Pad 6 Touch & Keys");
     }
     void setTouchRole() { touchRole = true; }
     void setPenRole() { penRole = true; }
+    void setAlsRole() { alsRole = true; }
 
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if (!out) return kIOReturnBadArgument;
-        *out = penRole ? IOBufferMemoryDescriptor::withBytes(kPenDescriptor, sizeof(kPenDescriptor), kIODirectionNone)
+        *out = alsRole ? IOBufferMemoryDescriptor::withBytes(kAlsDescriptor, sizeof(kAlsDescriptor), kIODirectionNone)
+             : penRole ? IOBufferMemoryDescriptor::withBytes(kPenDescriptor, sizeof(kPenDescriptor), kIODirectionNone)
              : touchRole ? IOBufferMemoryDescriptor::withBytes(kTouchScreenDescriptor, sizeof(kTouchScreenDescriptor), kIODirectionNone)
                          : IOBufferMemoryDescriptor::withBytes(kMacHidReportDescriptor, sizeof(kMacHidReportDescriptor), kIODirectionNone);
         return *out ? kIOReturnSuccess : kIOReturnNoMemory;
@@ -613,9 +775,20 @@ public:
         if (!setProperty("HIDDefaultBehavior", kOSBooleanTrue)) return false;
         setProperty("Built-In", kOSBooleanTrue);
         setProperty("DisplayIntegrated", kOSBooleanTrue);
+        if (alsRole) setProperty("VersionNumber", 1ULL, 32);     // the plug-in refuses a device without one
         if (touchRole || penRole) setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);   // all fingers of a report as one event
         if (!IOHIDDevice::start(provider)) return false;
+        if (touchRole || penRole) {
+            OSDictionary *match = serviceMatching("IOHIDEventService");
+            if (match) screenNotifier = addMatchingNotification(gIOPublishNotification, match, screenPublished, this, nullptr, 10000);
+            OSSafeReleaseNULL(match);
+        }
         registerService();
+        if (alsRole) {
+            gAls = this;
+            IOLog("PipaAls: light sensor device on\n");
+            return true;
+        }
         if (touchRole || penRole) {
             screenTimer = IOTimerEventSource::timerEventSource(this, screenTick);
             if (screenTimer && inputLoop->addEventSource(screenTimer) == kIOReturnSuccess) screenTimer->setTimeoutMS(1);
@@ -661,6 +834,7 @@ public:
     }
 
     void stop(IOService *provider) override {
+        if (screenNotifier) {screenNotifier->remove(); screenNotifier = nullptr;}
         if (screenTimer) {
             screenTimer->cancelTimeout();
             inputLoop->removeEventSource(screenTimer);
@@ -681,10 +855,11 @@ public:
             inputLoop->removeEventSource(accessibilityTimer);
             OSSafeReleaseNULL(accessibilityTimer);
         }
-        if (&native_touch_set_sink != nullptr && !penRole && (touchRole || !nativeTouchRequested())) native_touch_set_sink(nullptr, nullptr);
-        if (!touchRole && !penRole && &native_buttons_set_sink != nullptr) native_buttons_set_sink(nullptr, nullptr);
+        if (&native_touch_set_sink != nullptr && !penRole && !alsRole && (touchRole || !nativeTouchRequested())) native_touch_set_sink(nullptr, nullptr);
+        if (!touchRole && !penRole && !alsRole && &native_buttons_set_sink != nullptr) native_buttons_set_sink(nullptr, nullptr);
         if (gPenTarget == this) gPenTarget = nullptr;
         if (gStylus == this) gStylus = nullptr;
+        if (gAls == this) gAls = nullptr;
         IOHIDDevice::stop(provider);
     }
 
@@ -736,14 +911,30 @@ extern "C" void native_pen_frame(const uint8_t *data, size_t len, uint32_t absXM
                   (unsigned)st.x, (unsigned)st.y, (unsigned)st.pressure, (unsigned)st.distance, (int)st.tilt_x, (int)st.tilt_y,
                   (unsigned)st.btn1, (unsigned)st.btn2, (unsigned)st.battery, (unsigned)absXMax, (unsigned)absYMax,
                   (unsigned)(rep.x_lo | (rep.x_hi << 8)), (unsigned)(rep.y_lo | (rep.y_hi << 8)), (unsigned)rep.flags);
+        const bool entering = !gPenWasInRange;
         gPenWasInRange = true;
+        // Jitter (owner, 2026-12-14: the pointer shakes about 4 points with the pen held still): a speed-adaptive smoothing, in
+        // 1/16 HID units. Small differences (noise, slow moves) are followed by at least 1/8 per frame, differences of 400 HID units
+        // (about 35 pixels) and more at once, so quick strokes do not lag. Restarts where the pen enters range.
+        static int filtX, filtY;
+        {
+            const int rx = (rep.x_lo | (rep.x_hi << 8)) * 16, ry = (rep.y_lo | (rep.y_hi << 8)) * 16;
+            if (entering) { filtX = rx; filtY = ry; }
+            const int dx = rx - filtX, dy = ry - filtY;
+            const int ad = ((dx < 0 ? -dx : dx) > (dy < 0 ? -dy : dy) ? (dx < 0 ? -dx : dx) : (dy < 0 ? -dy : dy)) / 16;
+            int a = ad * 256 / 400;
+            if (a < 32) a = 32;
+            if (a > 256) a = 256;
+            filtX += dx * a / 256;
+            filtY += dy * a / 256;
+        }
         // Rate limit: continuous hover made the whole tablet slow (owner observation). Transitions (tip, barrel, entering
         // range) always go out; movement at most every 16 ms with the tip down, 33 ms hovering, and only past ~1 pixel. The native
         // pen takes strokes every 8 ms, and pressure changes count as movement.
         static uint64_t lastNs;
         static uint8_t lastFlags = 0xff;
         static uint16_t lastPx, lastPy, lastPressure;
-        const uint16_t px = static_cast<uint16_t>(rep.x_lo | (rep.x_hi << 8)), py = static_cast<uint16_t>(rep.y_lo | (rep.y_hi << 8));
+        const uint16_t px = static_cast<uint16_t>((filtX + 8) / 16), py = static_cast<uint16_t>((filtY + 8) / 16);
         uint64_t now = 0;
         absolutetime_to_nanoseconds(mach_absolute_time(), &now);
         if (rep.flags == lastFlags) {
@@ -772,6 +963,7 @@ extern "C" void native_pen_frame(const uint8_t *data, size_t len, uint32_t absXM
 }
 
 extern "C" IOService *native_hid_input_allocate(void) { return new PipaMacHidInput; }
+extern "C" void pipa_hid_user_activity(void) { PipaMacHidInput::userActivity(); }
 extern "C" IOService *native_hid_touch_allocate(void) {
     PipaMacHidInput *device = nativeTouchRequested() ? new PipaMacHidInput : nullptr;
     if (device) device->setTouchRole();
@@ -781,4 +973,18 @@ extern "C" IOService *native_hid_pen_allocate(void) {
     PipaMacHidInput *device = nativePenRequested() ? new PipaMacHidInput : nullptr;
     if (device) device->setPenRole();
     return device;
+}
+// pipa-als=1: the light sensor device with a value set by hand (kern.pipa_als); 2 and more: the sensor processor too (PipaSlpi.cpp).
+extern "C" IOService *native_hid_als_allocate(void) {
+    unsigned mode = 0;
+    if (!PE_parse_boot_argn("pipa-als", &mode, sizeof(mode)) || !mode) return nullptr;
+    pipa_als_centilux = 20000;      // 200 lux, an ordinary room, until the first reading
+    PipaMacHidInput *device = new PipaMacHidInput;
+    if (device) device->setAlsRole();
+    return device;
+}
+// May block briefly (the device's work loop): threads only.
+extern "C" void pipa_als_post(uint32_t centilux) {
+    pipa_als_centilux = centilux > kAlsMaxCentilux ? kAlsMaxCentilux : centilux;
+    PipaMacHidInput::alsPost();
 }

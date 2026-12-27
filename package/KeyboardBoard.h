@@ -287,7 +287,9 @@ static inline enum kbd_event_kind kbd_parse_packet(const uint8_t *buf, size_t le
             ++active;
         }
         out->tp.count = active;
-        if (len > 24u) out->tp.buttons = buf[24] & 0x03u;
+        // Xiaomi's touchpad report descriptor (nanosic_driver_v2/nano_input.h): report ID, then one byte of buttons (bit 0 left, bit 1 right),
+        // then three 6-byte fingers. The sub-packet starts at buf[3], so the buttons are at buf[4]. (buf[24] lies past the 21-byte report.)
+        if (len > 4u) out->tp.buttons = buf[4] & 0x03u;
         return out->kind;
     }
     if (buf[3] == KBD_NANOSIC_TYPE_CONSUMER) {
@@ -299,6 +301,8 @@ static inline enum kbd_event_kind kbd_parse_packet(const uint8_t *buf, size_t le
     return out->kind;
 }
 
+#define KBD_SCROLL_UNITS 120    // pad units of two-finger travel per wheel count
+
 // Stateful pointer tracker converting Nanosic absolute touchpad frames into smooth relative HID mouse/scroll reports.
 struct kbd_tp_tracker {
     int tracking;
@@ -306,6 +310,19 @@ struct kbd_tp_tracker {
     uint16_t prev_x;
     uint16_t prev_y;
     uint8_t prev_buttons;
+    // Tap detection (kbd_tp_tap).
+    int tap_active;
+    // Tunables the driver copies in before every call (0 = the built-in default).
+    int32_t cfg_scroll_units, cfg_scroll_max, cfg_tap_ms, cfg_swipe_units;
+    // Three-finger swipe (kbd_tp_swipe).
+    int swipe_active, swipe_fired;
+    int32_t swipe_x, swipe_y;
+    int tap_blocked;        // the pad was pressed down: lifting the finger afterwards is not a tap
+    int32_t scroll_acc;     // two-finger scroll: motion not yet turned into wheel counts
+    uint8_t tap_max_count;
+    int tap_moved;
+    uint16_t tap_x, tap_y;
+    uint32_t tap_start_ms;
 };
 
 static inline int8_t kbd_clamp_s8(int32_t v) {
@@ -346,17 +363,98 @@ static inline int kbd_tp_to_mouse(struct kbd_tp_tracker *st, const struct kbd_to
             out->dy = kbd_clamp_s8(dy);
             if (out->dx || out->dy) emit = 1;
         } else if (tp->count == 2u) {
-            // Two-finger vertical drag -> scroll wheel.
-            out->wheel = kbd_clamp_s8(-dy / 4);
+            // Two-finger vertical drag -> scroll wheel. Raw motion (pad units, 1800 over the pad height) is collected and turned into one wheel
+            // count for every KBD_SCROLL_UNITS, so a slow drag scrolls slowly and a fast one is capped (was: a count per 16 units, +-127 per frame).
+            st->scroll_acc += -((int32_t)primary->y - (int32_t)st->prev_y);
+            const int32_t unit = st->cfg_scroll_units > 0 ? st->cfg_scroll_units : (int32_t)KBD_SCROLL_UNITS;
+            const int32_t cap = st->cfg_scroll_max > 0 ? st->cfg_scroll_max : 3;
+            int32_t counts = st->scroll_acc / unit;
+            if (counts > cap) counts = cap;
+            if (counts < -cap) counts = -cap;
+            st->scroll_acc -= counts * unit;
+            if (st->scroll_acc > 4 * unit) st->scroll_acc = 4 * unit;
+            if (st->scroll_acc < -4 * unit) st->scroll_acc = -4 * unit;
+            out->wheel = (int8_t)counts;
             if (out->wheel) emit = 1;
         }
     }
+    if (tp->count != 2u) st->scroll_acc = 0;
     st->tracking = 1;
     st->prev_count = tp->count;
     st->prev_x = primary->x;
     st->prev_y = primary->y;
     st->prev_buttons = tp->buttons;
     return emit;
+}
+
+#define KBD_TAP_MAX_MS   250u
+#define KBD_TAP_MAX_MOVE 70u    // pad units (the pad is 2880 x 1800): the finger may drift a little
+
+// Tap to click. Call for every frame, in order, with the time of that frame (for the frame made up after the pad went quiet, the time of
+// the last real frame). Returns 0 for nothing, 1 for a one-finger tap (left click), 2 for a two-finger tap (right click) at the moment
+// the fingers lift. A press of the pad itself (buttons set) cancels the tap.
+static inline int kbd_tp_tap(struct kbd_tp_tracker *st, const struct kbd_touchpad_frame *tp, uint32_t now_ms) {
+    if (!st || !tp) return 0;
+    if (tp->count == 0u) {
+        int result = 0;
+        st->tap_blocked = 0;
+        if (st->tap_active && !st->tap_moved && (uint32_t)(now_ms - st->tap_start_ms) <= (st->cfg_tap_ms > 0 ? (uint32_t)st->cfg_tap_ms : KBD_TAP_MAX_MS)) {
+            result = st->tap_max_count == 1u ? 1 : (st->tap_max_count == 2u ? 2 : 0);
+        }
+        st->tap_active = 0;
+        return result;
+    }
+    const struct kbd_tp_contact *primary = NULL;
+    for (unsigned i = 0; i < KBD_NANOSIC_TP_SLOTS; ++i) {
+        if (tp->slots[i].active) { primary = &tp->slots[i]; break; }
+    }
+    if (!primary) return 0;
+    if (tp->buttons) { st->tap_active = 0; st->tap_blocked = 1; return 0; }
+    if (st->tap_blocked) return 0;
+    if (!st->tap_active) {
+        st->tap_active = 1;
+        st->tap_moved = 0;
+        st->tap_max_count = tp->count;
+        st->tap_x = primary->x;
+        st->tap_y = primary->y;
+        st->tap_start_ms = now_ms;
+        return 0;
+    }
+    if (tp->count > st->tap_max_count) st->tap_max_count = tp->count;
+    {
+        int32_t ax = (int32_t)primary->x - (int32_t)st->tap_x, ay = (int32_t)primary->y - (int32_t)st->tap_y;
+        if (ax < 0) ax = -ax;
+        if (ay < 0) ay = -ay;
+        if (ax + ay > (int32_t)KBD_TAP_MAX_MOVE && tp->count == st->tap_max_count) st->tap_moved = 1;
+        if ((uint32_t)(now_ms - st->tap_start_ms) > (st->cfg_tap_ms > 0 ? (uint32_t)st->cfg_tap_ms : KBD_TAP_MAX_MS)) st->tap_moved = 1;   // held too long: not a tap
+    }
+    return 0;
+}
+
+// Three-finger swipe: once per gesture, when the three fingers have travelled far enough, returns the HID key code of the arrow that
+// macOS binds with Control to the gesture (up 0x52 Mission Control, down 0x51 App Exposé, left 0x50 / right 0x4f switch Space), else 0.
+static inline int kbd_tp_swipe(struct kbd_tp_tracker *st, const struct kbd_touchpad_frame *tp) {
+    if (!st || !tp) return 0;
+    if (tp->count != 3u) {
+        if (tp->count == 0u) { st->swipe_active = 0; st->swipe_fired = 0; }
+        return 0;
+    }
+    int32_t cx = 0, cy = 0;
+    unsigned n = 0;
+    for (unsigned i = 0; i < KBD_NANOSIC_TP_SLOTS; ++i) {
+        if (tp->slots[i].active) { cx += tp->slots[i].x; cy += tp->slots[i].y; ++n; }
+    }
+    if (n != 3u) return 0;
+    cx /= 3; cy /= 3;
+    if (!st->swipe_active) { st->swipe_active = 1; st->swipe_fired = 0; st->swipe_x = cx; st->swipe_y = cy; return 0; }
+    if (st->swipe_fired) return 0;
+    const int32_t need = st->cfg_swipe_units > 0 ? st->cfg_swipe_units : 450;
+    const int32_t dx = cx - st->swipe_x, dy = cy - st->swipe_y;
+    const int32_t ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
+    if (ax < need && ay < need) return 0;
+    st->swipe_fired = 1;
+    if (ay >= ax) return dy < 0 ? 0x52 : 0x51;   // finger y grows downwards on the pad: moving up gives a smaller y
+    return dx < 0 ? 0x50 : 0x4f;
 }
 
 // Stage definitions for `pipa-kbd=<stage>` (1..4).

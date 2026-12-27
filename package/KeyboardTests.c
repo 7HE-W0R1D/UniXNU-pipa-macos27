@@ -98,9 +98,9 @@ int main(void) {
     CHECK(ev.tp.count == 2u && ev.tp.slots[1].x == KBD_NANOSIC_TP_MAX_X && ev.tp.slots[1].y == KBD_NANOSIC_TP_MAX_Y);
     CHECK(kbd_tp_to_mouse(&tr, &ev.tp, &mr) == 0); // transition 1->2 fingers anchors without jump
 
-    pkt[9] = (uint8_t)(416u & 0xffu); pkt[10] = (uint8_t)(416u >> 8); // dy = -64 -> /4 = -16 -> wheel = +4
+    pkt[9] = (uint8_t)(416u & 0xffu); pkt[10] = (uint8_t)(416u >> 8); // dy = -64: one wheel count per KBD_SCROLL_UNITS, the rest is kept
     CHECK(kbd_parse_packet(pkt, sizeof pkt, &ev) == KBD_EVT_TOUCHPAD);
-    CHECK(kbd_tp_to_mouse(&tr, &ev.tp, &mr) == 1 && mr.dx == 0 && mr.dy == 0 && mr.wheel == 4);
+    CHECK(kbd_tp_to_mouse(&tr, &ev.tp, &mr) == (64 / KBD_SCROLL_UNITS != 0) && mr.dx == 0 && mr.dy == 0 && mr.wheel == 64 / KBD_SCROLL_UNITS);
 
     puts("PASS: pipa magnetic keyboard (i2c2/QUP0-SE2, TLMM tiles, Nanosic 803 cmds, kbd/TP HID reports)");
     return 0;

@@ -14,6 +14,7 @@ extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidI
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
 extern "C" IOService *native_hid_pen_allocate(void) __attribute__((weak_import));
+extern "C" IOService *native_hid_als_allocate(void) __attribute__((weak_import));
 extern "C" {
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 volatile uint32_t native_hid_stage,native_hid_resource_found;
@@ -195,6 +196,11 @@ void native_hid_input_probe(void) {
                         IOService *pen=native_hid_pen_allocate();
                         bool penStarted=pen && pen->metaCast("IOHIDDevice") && pen->init() && pen->attach(resource) && pen->start(resource);
                         if(!penStarted && pen){pen->detach(resource);OSSafeReleaseNULL(pen);}
+                    }
+                    if(started && &native_hid_als_allocate) {
+                        IOService *als=native_hid_als_allocate();
+                        bool alsStarted=als && als->metaCast("IOHIDDevice") && als->init() && als->attach(resource) && als->start(resource);
+                        if(!alsStarted && als){als->detach(resource);OSSafeReleaseNULL(als);}
                     }
                     // The offline devices live for this bounded boot. Its
                     // service attachment and timer remain genuine live objects.
