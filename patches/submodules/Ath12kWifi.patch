@@ -1,0 +1,146 @@
+diff --git a/shim/include/lx.h b/shim/include/lx.h
+index cb77c5c..caf3414 100644
+--- a/shim/include/lx.h
++++ b/shim/include/lx.h
+@@ -417,9 +417,16 @@ static inline void put_unaligned_be16(u16 value, void *memory) {
+ 
+ /* io: BAR registers are volatile 32-bit words */
+ /* like the real accessors: a write is ordered after the memory writes before it, a read before the reads after it */
+-static inline u32 readl(const volatile void *a) { u32 v = *(const volatile u32 *)a; rmb(); return v; }
+ extern void (*lx_mmio_trace)(volatile void *a, u32 v);
++#ifdef PIPA_CRUMBS   /* pipa package/PipaCrumbs.h: area 3 (Wi-Fi), window 1, the address's low half */
++extern unsigned pipa_crumb_begin(unsigned area, unsigned window, unsigned reg, unsigned value);
++extern void pipa_crumb_end(unsigned token, unsigned value);
++static inline u32 readl(const volatile void *a) { unsigned m = pipa_crumb_begin(3, 1, (u32)(uintptr_t)a, 0); u32 v = *(const volatile u32 *)a; rmb(); pipa_crumb_end(m, v); return v; }
++static inline void writel(u32 v, volatile void *a) { wmb(); unsigned m = pipa_crumb_begin(3, 0x81, (u32)(uintptr_t)a, v); *(volatile u32 *)a = v; wmb(); pipa_crumb_end(m, v); }
++#else
++static inline u32 readl(const volatile void *a) { u32 v = *(const volatile u32 *)a; rmb(); return v; }
+ static inline void writel(u32 v, volatile void *a) { wmb(); if (lx_mmio_trace) lx_mmio_trace(a, v); *(volatile u32 *)a = v; }
++#endif
+ #define readl_relaxed readl
+ #define writel_relaxed writel
+ #define iowrite32 writel
+diff --git a/src/nw_cfg80211_control.c b/src/nw_cfg80211_control.c
+index 29c44db..169bbaf 100644
+--- a/src/nw_cfg80211_control.c
++++ b/src/nw_cfg80211_control.c
+@@ -160,6 +160,20 @@ static struct cfg80211_bss *find_bss(struct cfg80211_registered_device *rdev, co
+       nw_control_get_u32(request, NW_CONTROL_ATTR_FREQUENCY, &frequency)) return NULL;
+   struct ieee80211_channel *channel = ieee80211_get_channel(&rdev->wiphy, frequency);
+   if (!channel || (channel->flags & IEEE80211_CHAN_DISABLED)) return NULL;
++  struct cfg80211_bss *bss = cfg80211_get_bss(&rdev->wiphy, channel, bssid, ssid, ssid_length, IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_ANY);
++  if (bss) return bss;
++  /* A CPU without pointer authentication (pipa) spends longer computing the SAE commit than the 30 s
++   * scan-result lifetime, so the lookup above no longer sees the network the supplicant chose. An expired
++   * entry stays listed until the next scan completes: renew one heard in the last 3 minutes and look again. */
++  struct cfg80211_internal_bss *entry; bool renewed = false; unsigned long now = jiffies;
++  spin_lock_bh(&rdev->bss_lock);
++  list_for_each_entry(entry, &rdev->bss_list, list) {
++    if (entry->pub.channel != channel || !ether_addr_equal(entry->pub.bssid, bssid) || !time_before(now, entry->ts + 180 * HZ)) continue;
++    entry->ts = now; renewed = true;
++  }
++  spin_unlock_bh(&rdev->bss_lock);
++  if (!renewed) return NULL;
++  lx_log(6, "wifi-ctl: renewed an expired scan entry (%u MHz) for the join", frequency);
+   return cfg80211_get_bss(&rdev->wiphy, channel, bssid, ssid, ssid_length, IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_ANY);
+ }
+ static int authenticate(struct cfg80211_registered_device *rdev, const struct nw_control_view *request) {
+@@ -357,7 +371,20 @@ static int request_locked(struct cfg80211_registered_device *rdev, const struct
+   default: return NW_CONTROL_UNSUPPORTED;
+   }
+ }
++static int native_request_inner(void *unused, uint64_t session, const struct nw_control_view *request, struct nw_control_builder *reply);
++/* pipa: log the first native requests and their results (the supplicant's own output does not reach the kernel log). */
+ static int native_request(void *unused, uint64_t session, const struct nw_control_view *request, struct nw_control_builder *reply) {
++  static unsigned logged;
++  int result = native_request_inner(unused, session, request, reply);
++  if (logged < 200 || result) {
++    if (logged < 400) lx_log(6, "wifi-ctl: op %u gen %u/%u owner %d primary %s%s radio %d -> %d", request->header.operation,
++                             request->header.generation, generation, session == owner, primary ? primary->name : "none",
++                             primary && primary->registered ? "" : "(unregistered)", radio_enabled, result);
++    logged++;
++  }
++  return result;
++}
++static int native_request_inner(void *unused, uint64_t session, const struct nw_control_view *request, struct nw_control_builder *reply) {
+   (void)unused;
+   nw_control_reply_state(reply, generation, 0);
+   if (session != owner) return NW_CONTROL_STALE;
+@@ -382,7 +409,7 @@ static int native_request(void *unused, uint64_t session, const struct nw_contro
+     wiphy_lock(&rdev->wiphy);
+     result = request_locked(rdev, request, reply);
+     wiphy_unlock(&rdev->wiphy);
+-  } else result = common_error(result);
++  } else { lx_log(4, "wifi-ctl: dev_open(%s) failed: %d", primary->name, result); result = common_error(result); }
+   rtnl_unlock();
+   return result;
+ }
+@@ -436,6 +463,7 @@ void nl80211_notify_iface(struct cfg80211_registered_device *rdev, struct wirele
+   (void)rdev;
+   if (command == NL80211_CMD_NEW_INTERFACE && !primary && wdev->iftype == NL80211_IFTYPE_STATION && wdev->netdev) {
+     primary = wdev->netdev; dev_hold(primary); queue_work(system_wq, &ready_work);
++    lx_log(6, "wifi-ctl: primary station interface %s", primary->name);
+   } else if (command == NL80211_CMD_DEL_INTERFACE && primary == wdev->netdev) {
+     cancel_work_sync(&ready_work); dev_put(primary); primary = NULL; sa_query_registered = false; snapshot_free();
+   }
+diff --git a/src/nw_mainline.c b/src/nw_mainline.c
+index 7fbeed2..b1bf10d 100644
+--- a/src/nw_mainline.c
++++ b/src/nw_mainline.c
+@@ -254,7 +254,8 @@ int nw_wifi_connect(const u8 *ssid, size_t length, const u8 *address, const char
+   }
+   if (password) { ui.password_length = password_length; memcpy(ui.password, password, password_length); }
+   clear_connection(NW_STA_AUTH); status.ssid_len = length; memcpy(status.ssid, ssid, length); epoch++;
+-  join_waiting = true; join_deadline = lx_now_ms() + 30000;
++  /* 120 s: on a CPU without PAC (pipa) the arm64e supplicant's SAE commit alone took about 43 s. */
++  join_waiting = true; join_deadline = lx_now_ms() + 120000;
+   lx_shared_spin_unlock(&boundary_lock); return 0;
+ }
+ void nw_wifi_disconnect(void) {
+@@ -270,6 +271,11 @@ void nw_wifi_power(int enabled) {
+   if (scan_waiting) { scan_waiting = false; scan_ack_pending = true; }
+   clear_connection(enabled ? NW_STA_IDLE : NW_STA_OFF); epoch++; lx_shared_spin_unlock(&boundary_lock);
+ }
++/* Nonzero while a radio on/off request has not been carried out yet (the platform sleep waits for the teardown before it suspends the chip). */
++int nw_wifi_teardown_pending(void) {
++  lx_shared_spin_lock(&boundary_lock); int pending = radio.pending; lx_shared_spin_unlock(&boundary_lock);
++  return pending;
++}
+ int nw_wifi_bss_count(void) { lx_shared_spin_lock(&boundary_lock); unsigned count = bss_count; lx_shared_spin_unlock(&boundary_lock); return count; }
+ int nw_wifi_bss_get(int index, struct nw_bss_info *out) {
+   if (!out) return -EINVAL; lx_shared_spin_lock(&boundary_lock);
+diff --git a/tools/build-supplicant.py b/tools/build-supplicant.py
+index 0cdcdb8..a682b3e 100644
+--- a/tools/build-supplicant.py
++++ b/tools/build-supplicant.py
+@@ -12,9 +12,11 @@ root = Path(__file__).resolve().parents[1]
+ parser = argparse.ArgumentParser(description=__doc__)
+ parser.add_argument("--target", choices=("host", "ios", "macos"), default="ios")
+ parser.add_argument("--jobs", type=int, default=8)
++# arm64 avoids pointer-authentication instructions, which a CPU without PAC (pipa) must trap and emulate.
++parser.add_argument("--arch", choices=("arm64e", "arm64"), default="arm64e")
+ args = parser.parse_args()
+ subprocess.run(["python3", str(root / "tools/prepare-supplicant.py")], check=True)
+-output = root / f"out/wpa-{args.target}"
++output = root / (f"out/wpa-{args.target}" + ("" if args.arch == "arm64e" else f"-{args.arch}"))
+ config_sha = hashlib.sha256((root / "userspace/supplicant.config").read_bytes()).hexdigest()
+ prev_config_sha = ""
+ if (output / "report.json").is_file():
+@@ -32,7 +34,7 @@ link = []
+ if args.target in ("ios", "macos"):
+     sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos" if args.target == "ios" else "macosx", "--show-sdk-path"],
+                                   text=True).strip()
+-    link = ["-target", "arm64e-apple-ios27.0" if args.target == "ios" else "arm64e-apple-macos27.0", "-isysroot", sdk]
++    link = ["-target", f"{args.arch}-apple-ios27.0" if args.target == "ios" else f"{args.arch}-apple-macos27.0", "-isysroot", sdk]
+     flags += link
+ command = ["make", f"-j{args.jobs}", "wpa_supplicant", "V=1", f"CC={compiler}",
+            f"BUILDDIR={output}", f"EXTRA_CFLAGS={shlex.join(flags)}", f"LDFLAGS={shlex.join(link)}"]
+@@ -49,7 +51,7 @@ binary = output / "bin/wpa_supplicant"
+ binary.parent.mkdir(exist_ok=True)
+ shutil.copy2(root / "out/wpa-src/wpa_supplicant/wpa_supplicant", binary)
+ (output / "report.json").write_text(json.dumps({
+-    "target": args.target, "built": True, "hardware_verified": False,
++    "target": args.target, "arch": args.arch, "built": True, "hardware_verified": False,
+     "authentication_algorithms_modified": False,
+     "native_adapter": json.loads((root / "out/wpa-src/native-adapter.json").read_text()),
+     "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),

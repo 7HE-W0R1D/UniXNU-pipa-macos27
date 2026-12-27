@@ -24,6 +24,11 @@ on:
 permissions:
   contents: read
 
+# The revisions this tree is written against. Raise them together with patches/submodules.
+env:
+  UNIXNU_COMMIT: d87c345bbbb7e47f686d7463ad8489bd9a0138e0
+  ATH12KWIFI_COMMIT: 7a7ea62c01535804e6da0e65ab01b5f01f6934df
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -107,13 +112,15 @@ jobs:
           dtc -I dts -O dtb -i socs/sm8250/dts -o /tmp/pipa.dtb dts/pipa.dts
           test -s /tmp/pipa.dtb
 
-      - name: Clone upstream UniXNU (shallow) and Ath12kWifi for Format 2 & kit verification
+      - name: Clone pinned UniXNU and Ath12kWifi for Format 2 & kit verification
         run: |
           set -euo pipefail
           mkdir -p ../unixnu-deps
-          git clone --depth 1 https://github.com/UniXNU/UniXNU.git ../unixnu-deps/UniXNU
+          git clone --filter=blob:none https://github.com/UniXNU/UniXNU.git ../unixnu-deps/UniXNU
+          git -C ../unixnu-deps/UniXNU checkout -q "$UNIXNU_COMMIT"
           git -C ../unixnu-deps/UniXNU submodule update --init --depth 1 kits/XnuPrelink kits/AdrenoFirmware
-          git clone --depth 1 https://github.com/UniXNU/Ath12kWifi.git ../unixnu-deps/Ath12kWifi
+          git clone --filter=blob:none https://github.com/UniXNU/Ath12kWifi.git ../unixnu-deps/Ath12kWifi
+          git -C ../unixnu-deps/Ath12kWifi checkout -q "$ATH12KWIFI_COMMIT"
 
       - name: Run A650GmuTests (aarch64/qemu), PipaAth11k ABI check, and check-pipa.py (--board-only)
         run: |
@@ -227,11 +234,12 @@ jobs:
           clang --version | head -n 1
           lld-link --version | head -n 1
 
-      - name: Clone UniXNU and uefi-pipa (shallow)
+      - name: Clone pinned UniXNU and uefi-pipa
         run: |
           set -euo pipefail
           mkdir -p ../unixnu-deps
-          git clone --depth 1 https://github.com/UniXNU/UniXNU.git ../unixnu-deps/UniXNU
+          git clone --filter=blob:none https://github.com/UniXNU/UniXNU.git ../unixnu-deps/UniXNU
+          git -C ../unixnu-deps/UniXNU checkout -q "$UNIXNU_COMMIT"
           git clone --depth 1 https://github.com/xVanTuring/uefi-pipa.git ../unixnu-deps/uefi-pipa
 
       - name: Run uefi-pipa DSC/FDF/MemoryMapLib/splash preflight & UniXNU toolchain check

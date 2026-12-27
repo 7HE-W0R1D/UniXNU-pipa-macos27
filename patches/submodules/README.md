@@ -11,6 +11,7 @@ commit it names, before building.
 | `GopFramebuffer.patch` | UniXNU/GopFramebuffer | `96c18349` | frames shown in step with the panel's refresh |
 | `ArmCpu.patch` | UniXNU/ArmCpu | `13a27d44` | what a core finds after a deep power-down (measurement), PSCI OS-initiated mode switch |
 | `ArmDTPlatform.patch` | UniXNU/ArmDTPlatform | `8491e986` | restart into fastboot, power management of Apple's virtual USB controller (cameras) |
+| `Ath12kWifi.patch` | UniXNU/Ath12kWifi | `61c3fac1` | longer join time and renewed scan entries for CPUs without pointer authentication, wait for the radio before sleep, arm64 supplicant. That repository states no licence; the patch follows its terms |
 | `UniXNU.patch` | UniXNU/UniXNU | `d87c345b` | macOS 27.3 driver roots for this tablet, stub names |
 | `NativeMetal.patch` | UniXNU/NativeMetal | `0389d5f` | the Adreno 650 port of the Metal driver, see below |
 | `Mesa.patch` | mesa/mesa | `85fda3b` | pixel shader inputs without gaps, needed by `NativeMetal.patch` |
