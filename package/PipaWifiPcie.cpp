@@ -42,6 +42,7 @@ extern "C" {
 #include <sys/kpi_mbuf.h>
 #include "GpuPowerBoard.h"
 #include "PipaWifiPcie.h"
+#include "PipaCrumbs.h"
 #include "PipaAirport.h"
 #include "SmmuBypass.h"
 #include "WifiPcieBoard.h"
@@ -286,12 +287,17 @@ bool mapRegion(uint64_t phys, uint64_t length, Region &region) {
 }
 
 inline uint32_t rd32(uintptr_t base, uint32_t off) {
-    return *reinterpret_cast<volatile uint32_t *>(base + off);
+    const unsigned mark = pipa_crumb_begin(PIPA_CRUMB_WIFI, 0, uint32_t(base) + off, 0);
+    const uint32_t v = *reinterpret_cast<volatile uint32_t *>(base + off);
+    pipa_crumb_end(mark, v);
+    return v;
 }
 
 inline void wr32(uintptr_t base, uint32_t off, uint32_t value) {
+    const unsigned mark = pipa_crumb_begin(PIPA_CRUMB_WIFI, PIPA_CRUMB_WRITE, uint32_t(base) + off, value);
     *reinterpret_cast<volatile uint32_t *>(base + off) = value;
     __asm__ volatile("dsb sy" ::: "memory");
+    pipa_crumb_end(mark, value);
 }
 
 void cacheRange(void *p, size_t len, int op) { // 0 clean, 1 clean+invalidate, 2 invalidate
@@ -537,6 +543,7 @@ void wifiEvScanDone(void) {
 }
 
 void wifiEvConnectDone(int result) {
+    if (result == NW_RES_OK && &pipa_airport_joined) pipa_airport_joined();
     bool up = (result == NW_RES_OK) && !(&pipa_airport_link_hidden && pipa_airport_link_hidden());
     gWifi.linkUp = up;
     uint64_t speedBps = up ? 150000000ULL : 0ULL;
@@ -1712,6 +1719,7 @@ void wifiThread(void *, wait_result_t) {
               static_cast<unsigned long long>(gWifi.barMsi.bar0_size));
         return;
     }
+    pipa_crumb_base(PIPA_CRUMB_WIFI, gWifi.bar0.va);
 
     gBoard.bar = reinterpret_cast<void *>(gWifi.bar0.va);
     gBoard.bar_len = gWifi.bar0.len;

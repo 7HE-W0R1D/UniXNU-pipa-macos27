@@ -363,6 +363,7 @@ def run_build(ath12k_dir: Path, out_dir: Path, cc: str, ar: str, target: str, jo
         "-DCONFIG_MAC80211_STA_HASH_MAX_SIZE=0",
         '-DCONFIG_MAC80211_RC_DEFAULT=""',
         "-DCONFIG_ATH11K=1",
+        "-DPIPA_CRUMBS=1",
         "-DCONFIG_ATH11K_PCI=1",
         "-DCONFIG_ATH11K_DEBUG=1",
         "-Dsock_release=nw_sock_release",

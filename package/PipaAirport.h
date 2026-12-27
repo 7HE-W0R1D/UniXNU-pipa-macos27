@@ -18,6 +18,7 @@ int pipa_airport_user_join(void) __attribute__((weak_import));      // the daemo
 void pipa_airport_history(void) __attribute__((weak_import));        // log the first radio requests
 int pipa_airport_link_hidden(void) __attribute__((weak_import));    // left or switched off: the module's link is not reported
 void pipa_airport_scan_done(void) __attribute__((weak_import));
+void pipa_airport_joined(void) __attribute__((weak_import));
 void pipa_airport_connect_done(int result) __attribute__((weak_import));
 void pipa_airport_link_lost(int reason) __attribute__((weak_import));
 void pipa_airport_link_update(const struct nw_wifi_status *status) __attribute__((weak_import));

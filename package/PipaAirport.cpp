@@ -35,6 +35,9 @@ int nw_wifi_scan_frequencies(const uint8_t *ssid, size_t len, const uint32_t *mh
 int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen) __attribute__((weak_import));
 void nw_wifi_disconnect(void) __attribute__((weak_import));
 void nw_wifi_power(int enabled) __attribute__((weak_import));
+int nw_wifi_teardown_pending(void) __attribute__((weak_import));
+int nw_wifi_m3_request(int enter) __attribute__((weak_import));   // PipaAth11kWifi nw_qca6390_m3.c
+int nw_wifi_m3_state(void) __attribute__((weak_import));
 int pipa_kev_post(struct kev_msg *) __asm__("_kev_post_msg");   // the header declares it without C linkage
 }
 
@@ -62,7 +65,7 @@ enum {
 // for the scan-done event.
 enum { kScanTypeCached = 3 };
 // events
-enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10 };
+enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10, kEvScanCacheUpdated = 15 };
 // results of an association, as the framework numbers them
 enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
 
@@ -106,6 +109,8 @@ static_assert(sizeof(link_event) == 32, "link event layout");
 
 bool gPower = true;
 bool gLinkSuppressed;   // hide the old station snapshot while an explicit disconnect drains
+bool gDrained = true;   // the association the last disconnect request ended is gone: a link that comes up now is a new one
+uint64_t gHiddenMs;     // when the last disconnect was asked for
 bool gKeepJoin;         // pipa-wifi-aj=2
 bool gKeyed;            // the last join used a passphrase
 int gAssocResult = kAssocPending;
@@ -115,6 +120,10 @@ unsigned gScanCursor, gScanning;
 // When the channels were last scanned on the air and since when the link is up (WifiScanPolicy.h), in ms of the clock that counts sleep.
 sheng_wifi_air gAir;
 uint64_t gLinkUpMs;
+// Until the first link of this boot: when a real scan last ended (0: none yet).
+uint64_t gScanEndedMs;
+bool gEverUp;
+constexpr uint64_t kFirstJoinGraceMs = 4000;
 uint64_t continuous_ms() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_continuous_time(), &ns); return ns / 1000000; }
 bool gUserJoin;         // the wireless daemon joined, left or switched the radio itself: the unattended join steps aside
 uint32_t gLogged[512 / 32];
@@ -143,7 +152,7 @@ void post_event(uint32_t code, const void *payload, size_t length) {
   msg.dv[0].data_length = sizeof name; msg.dv[0].data_ptr = name;
   msg.dv[1].data_length = static_cast<uint32_t>(length); msg.dv[1].data_ptr = const_cast<void *>(payload);
   const int error = pipa_kev_post(&msg);
-  if (code != kEvScanDone || error) log(6, "PipaAirport: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);
+  if ((code != kEvScanDone && code != kEvScanCacheUpdated) || error) log(6, "PipaAirport: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);
 }
 // The link as the network configuration sees it (the family posts the link events and sets the interface's flags).
 void post_link(bool up) {
@@ -170,6 +179,8 @@ void disconnect_user() {
   remember(gKeepJoin ? 'l' : 'L');
   if (gKeepJoin) { log(6, "PipaAirport: a disconnect request is not carried out (pipa-wifi-aj=2)"); return; }
   const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
+  nw_wifi_status before; nw_wifi_status_get(&before);
+  gDrained = before.state < NW_STA_AUTH; gHiddenMs = continuous_ms();
   gUserJoin = true; gLinkSuppressed = true; gAssocResult = kAssocFailed;
   nw_wifi_disconnect();
   pipa_wifi_wake();
@@ -178,6 +189,20 @@ void disconnect_user() {
   log(6, "PipaAirport: explicit link down");
   post_link_down(false, 0);
   if (pending) post_association_result();
+}
+
+// The radio on or off as the daemon's power request does it (and as a platform sleep does, pipa_wifi_sleep).
+void set_radio(bool on) {
+  const bool was = gPower;
+  if (!on && was) {
+    // Switching the radio off ends the link but is not a choice of network: the daemon also does it while it starts, so an
+    // unattended join (pipa-wifi-aj=2) goes on once the radio is back. Joining or leaving by request still ends it.
+    const bool keep = gKeepJoin, user = gUserJoin;
+    gKeepJoin = false; disconnect_user(); gKeepJoin = keep; gUserJoin = user || !keep;
+  }
+  gPower = on;
+  if (on && !was && gKeepJoin) gLinkSuppressed = false;
+  nw_wifi_power(gPower); pipa_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0);
 }
 int drain_disconnect() {
   disconnect_user(); pipa_wifi_wake();
@@ -193,6 +218,7 @@ int drain_disconnect() {
 }
 void visible_status(nw_wifi_status &st) {
   nw_wifi_status_get(&st);
+  if (st.state < NW_STA_AUTH) gDrained = true;
   if (!gPower || gLinkSuppressed) {
     st.state = NW_STA_IDLE; st.ssid_len = 0; memset(st.ssid, 0, sizeof st.ssid);
     memset(st.bssid, 0, sizeof st.bssid); st.freq_mhz = 0; st.signal_dbm = 0;
@@ -200,7 +226,18 @@ void visible_status(nw_wifi_status &st) {
 }
 
 // ---- what the module tells us ----
-void on_scan_done() { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; post_event(kEvScanDone, nullptr, 0); }
+// macOS's own drivers follow every scan with SCAN_CACHE_UPDATED. locationd reads scan results only on that event: without it every
+// Wi-Fi position request ended with "location unavailable" (2026-12-25). It goes out a moment later, so that the scan's own reader has
+// taken the records first: a second reader starts the one cursor (gScanCursor) again.
+constexpr uint32_t kScanCacheEventDelayMs = 300;
+thread_call_t gScanCacheEvent;
+void scan_cache_updated(thread_call_param_t, thread_call_param_t) { post_event(kEvScanCacheUpdated, nullptr, 0); }
+void on_scan_done() {
+  __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; post_event(kEvScanDone, nullptr, 0);
+  if (!gScanCacheEvent) gScanCacheEvent = thread_call_allocate(scan_cache_updated, nullptr);
+  if (!gScanCacheEvent) return;
+  uint64_t at; clock_interval_to_deadline(kScanCacheEventDelayMs, kMillisecondScale, &at); thread_call_enter_delayed(gScanCacheEvent, at);
+}
 // A scan answered from the cache finishes after the time a short scan takes: answered at once, the daemon asks again straight away.
 thread_call_t gCachedScan;
 void cached_scan_done(thread_call_param_t, thread_call_param_t) { on_scan_done(); }
@@ -351,24 +388,21 @@ int apple80211(bool set, apple80211req &rq) {
     switch (type) {
     case kPower: {
       uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT;
-      const bool on = in[2] != 0, was = gPower;
+      const bool on = in[2] != 0;
       remember(on ? 'p' : 'P');
       log(6, "PipaAirport: power set %u", in[2]);
-      if (!on && was) {
-        // Switching the radio off ends the link but is not a choice of network: the daemon also does it while it starts, so an
-        // unattended join (pipa-wifi-aj=2) goes on once the radio is back. Joining or leaving by request still ends it.
-        const bool keep = gKeepJoin, user = gUserJoin;
-        gKeepJoin = false; disconnect_user(); gKeepJoin = keep; gUserJoin = user || !keep;
-      }
-      gPower = on;
-      if (on && !was && gKeepJoin) gLinkSuppressed = false;
-      nw_wifi_power(gPower); pipa_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0;
+      set_radio(on); return 0;
     }
     case kScanReq: case kScanReqMultiple: {
       if (!gPower) return ENETDOWN;
       if (gLinkSuppressed) {
         nw_wifi_status current; nw_wifi_status_get(&current);
-        if (current.state >= NW_STA_AUTH) return EBUSY; // preserve pending teardown
+        if (current.state >= NW_STA_AUTH) {
+          // Preserve pending teardown; one that has not come after 5 s was lost (the slot holds one request): ask again.
+          const uint64_t now = continuous_ms();
+          if (now - gHiddenMs > 5000) { gHiddenMs = now; log(6, "PipaAirport: disconnect repeated"); nw_wifi_disconnect(); pipa_wifi_wake(); }
+          return EBUSY;
+        }
       }
       // The channels asked for go with it (WifiScan.h sheng_wifi_scan_frequencies): every band took longer than the scan is waited for.
       uint32_t ssidLength = 0, scanType = 0, frequencies = 0, mhz[SHENG_WIFI_SCAN_FREQUENCIES]; const uint8_t *ssid = nullptr;
@@ -401,7 +435,12 @@ int apple80211(bool set, apple80211req &rq) {
       const uint64_t now = continuous_ms();
       if (st.state != NW_STA_UP) gLinkUpMs = 0; else if (!gLinkUpMs) gLinkUpMs = now;
       const sheng_wifi_link link = st.state == NW_STA_UP ? ShengWifiLinkUp : st.state >= NW_STA_AUTH ? ShengWifiLinkJoining : ShengWifiLinkNone;
-      if (!sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
+      if (link == ShengWifiLinkUp) gEverUp = true;
+      // At startup the supplicant joins from the scan that has just ended, while airportd asks for its own: on 2026-12-25 that scan went on
+      // the air first and the join waited 7 to 11 s for its end. Until the first link a request this soon gets the held networks.
+      const bool joinStarts = !gEverUp && link == ShengWifiLinkNone && nw_wifi_bss_count() > 0 && gScanEndedMs && now - gScanEndedMs < kFirstJoinGraceMs;
+      if (joinStarts) log(6, "PipaAirport: scan request %llu ms after a scan, first join pending: answered from the cache", now - gScanEndedMs);
+      if (joinStarts || !sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "PipaAirport: scan %u while joined: answered from the cache", answered);
         gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
@@ -548,8 +587,53 @@ extern "C" void pipa_airport_history(void) {
     at += static_cast<size_t>(snprintf(line + at, sizeof line - at, " %c@%u", gHistory[i].what ? gHistory[i].what : '?', gHistory[i].at));
   log(6, "PipaAirport: requests %u:%s power=%d hidden=%d user=%d keep=%d", gHistoryCount, line, gPower, gLinkSuppressed, gUserJoin, gKeepJoin);
 }
+// The supplicant joined by itself after the daemon had asked, at startup, to leave a network it was not on (2026-12-26: 2 of 4 starts).
+// The link stayed hidden and every scan was refused as busy: no address until the next start.
+extern "C" void pipa_airport_joined(void) {
+  if (!gPower || !gLinkSuppressed || !gDrained) return;
+  gLinkSuppressed = false; log(6, "PipaAirport: new link shown");
+}
 extern "C" int pipa_airport_link_hidden(void) { return !gPower || gLinkSuppressed ? 1 : 0; }
-extern "C" void pipa_airport_scan_done(void) { on_scan_done(); }
+extern "C" void pipa_airport_scan_done(void) { gScanEndedMs = continuous_ms(); on_scan_done(); }
 extern "C" void pipa_airport_connect_done(int result) { on_connect_done(result); }
 extern "C" void pipa_airport_link_lost(int reason) { on_link_lost(reason); }
 extern "C" void pipa_airport_link_update(const struct nw_wifi_status *status) { on_link_update(status); }
+
+// A platform sleep (PipaPlatformSleep.cpp, thread context): the radio off as the daemon would switch it, then the chip told that the host
+// sleeps (Wi-Fi M3); at the wake the reverse, and the daemon sees the radio come back and joins again. 0: off and in M3; 1: the radio was
+// off already, left alone; 2: off, M3 not entered (the chip stays awake); negative: not available. Waking returns 0.
+extern "C" int pipa_wifi_sleep(int sleeping) {
+  static bool off, asked;   // asked: an M3 request was made at the last sleep, whether or not it was seen to finish in time
+  if (!&nw_wifi_power || !&nw_wifi_m3_request || !&nw_wifi_m3_state || !&nw_wifi_teardown_pending) return -1;
+  if (sleeping) {
+    if (off) return 0;
+    if (!gPower) return 1;
+    log(6, "PipaAirport: radio off for sleep");
+    set_radio(false);
+    off = true;
+    unsigned waited = 0;
+    for (; waited < 2000 && nw_wifi_teardown_pending(); waited += 10) {pipa_wifi_wake(); IOSleep(10);}
+    nw_wifi_m3_request(1);
+    asked = true;
+    int state = 2;
+    unsigned ms = 0;
+    for (; ms < 12000 && (state = nw_wifi_m3_state()) == 2; ms += 10) {pipa_wifi_wake(); IOSleep(10);}
+    // The radio-off in the wireless worker took about 14 s on 2026-12-20 (2 s + 12 s of waiting both ran out, and the chip entered M3
+    // 30 ms later), so a late M3 is normal here: the wake side always asks to leave, and the request is a no-op when the chip is awake.
+    log(6, "PipaAirport: link for sleep: %s (m3 %d, teardown %u ms, m3 %u ms)", state == 1 ? "M3" : "not in M3 yet", state, waited, ms);
+    return state == 1 ? 0 : 2;
+  }
+  if (!off) return 0;
+  off = false;
+  if (asked) {
+    asked = false;
+    nw_wifi_m3_request(0);
+    int state = 2;
+    unsigned ms = 0;
+    for (; ms < 12000 && ((state = nw_wifi_m3_state()) == 2 || state == 1); ms += 10) {pipa_wifi_wake(); IOSleep(10);}
+    log(6, "PipaAirport: woke from M3 (m3 %d after %u ms)", state, ms);
+  }
+  log(6, "PipaAirport: radio on after sleep");
+  set_radio(true);
+  return 0;
+}
