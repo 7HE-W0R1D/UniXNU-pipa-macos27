@@ -49,8 +49,10 @@
 #include <pexpert/pexpert.h>
 #include <string.h>
 extern "C" {
+#include "PipaCrumbs.h"
 #include "GpuPowerBoard.h"
 #include "A650Gmu.h"
+#include "SysCache.h"
 extern const uint8_t native_gpu_gmu_firmware[] __attribute__((weak_import));
 extern const uint32_t native_gpu_gmu_firmware_size __attribute__((weak_import));
 extern const uint8_t native_gpu_sqe_firmware[] __attribute__((weak_import));
@@ -89,8 +91,16 @@ NativeAdrenoVm *NativeAdrenoGpuContextVm();
 IOReturn native_adreno_publish(NativeAdrenoVm *, NativeAdrenoSubmit *, NativeAdrenoRing *, const NativeAdrenoRingClock *,
                                const NativeAdrenoTimer *, const NativeAdrenoAbiDeviceInfo *, uint32_t, uint32_t);
 uint32_t native_adreno_publish_stats(uint32_t *);
+extern uint32_t *(*native_adreno_hang_space)(size_t *words);
+extern size_t (*native_adreno_hang_registers)(uint32_t *out, size_t words);
+bool native_adreno_hang_poll(NativeAdrenoRestart, void *, uint32_t detects, bool force, NativeAdrenoRecovery *, char client[20]);
+IOReturn native_adreno_submit_raw(const uint32_t *, size_t);
 IOService *native_adreno_published_service();
 extern volatile uint32_t native_adreno_pool_stats[8];
+extern volatile uint32_t native_adreno_contiguous[4];
+extern volatile uint32_t native_adreno_table_switches[8];
+extern volatile uint32_t native_adreno_vm_peak[6], native_adreno_client_stats[9][6], native_adreno_map_fail[7][2], native_adreno_window_overflow[8][3];
+extern volatile uint64_t native_adreno_import_diag[10];
 }
 
 // Rows (at most 119 characters each, as the log copies them): 0 summary, 1 GCC, 2 GPUCC, 3 SMMU, 4-5 GMU clocks, 6-7 GMU state,
@@ -129,9 +139,24 @@ bool mapWindow(unsigned w) {
     return gVa[w] != 0;
 }
 void delayUs(void *, unsigned us) {IODelay(us);}
+// One copy of the two long inline sequences of GpuPowerBoard.h: the boot image has room for the kernel at its present 2 MiB step only.
+__attribute__((noinline)) void powerRun(const gpb_io *io, unsigned mode, unsigned have, gpb_result *r) {gpb_run(io, mode, have, r);}
+__attribute__((noinline)) void powerClocks(const gpb_io *io, gpb_result *r, gpb_gmu_clock_on *o) {gpb_gmu_clocks_on(io, r, o);}
+// While the GPU's power domains are off (gpuPowerCycle) a read of the GPU, its SMMU or the GMU hangs the bus. Every access goes through
+// here first: other threads wait until the owner has the power back. False: the caller may not block; leave the register alone.
+volatile thread_t gPowerOwner;
+bool powerGate() {
+    while (gPowerOwner && gPowerOwner != current_thread()) {
+        if (!ml_get_interrupts_enabled() || ml_at_interrupt_context() || get_preemption_level() != 0) return false;
+        IOSleep(1);
+    }
+    return true;
+}
 int rd(void *, unsigned w, uint32_t off, uint32_t *out) {
-    if (w >= GPB_WINDOWS || !gVa[w] || off >= kLen[w] || (off & 3)) return -1;
+    if (w >= GPB_WINDOWS || !gVa[w] || off >= kLen[w] || (off & 3) || !powerGate()) return -1;
+    const unsigned mark = pipa_crumb_begin(PIPA_CRUMB_GPU, 0x10 + w, off, 0);
     *out = *reinterpret_cast<volatile uint32_t *>(gVa[w] + off);
+    pipa_crumb_end(mark, *out);
     return 0;
 }
 // The registers a mode may write; everything else (the GMU, RSCC, GPU and SMMU windows included) is refused.
@@ -141,13 +166,16 @@ bool writable(unsigned w, uint32_t off) {
     if (gMode < 6) return false;
     if (w == GPB_WIN_GCC_VOTE) return off == GPB_GCC_PLL_VOTE;
     if (w == GPB_WIN_GCC_GPU) return off == GPB_GCC_DDRSS_GPU_AXI || off == GPB_GCC_GPU_MEMNOC_GFX;
-    if (w == GPB_WIN_GPUCC) return off == GPB_CC_GMU_RCGR || off == GPB_CC_GMU_RCGR + 4 || off == GPB_CC_CX_GMU_CLK || off == GPB_CC_CXO_CLK;
+    if (w == GPB_WIN_GPUCC) return off == GPB_CC_GMU_RCGR || off == GPB_CC_GMU_RCGR + 4 || off == GPB_CC_CX_GMU_CLK || off == GPB_CC_CXO_CLK || off == GPB_CC_GX_GDSCR ||
+                                   off == 0x1008 || off == 0x1068 || off == 0x111c;   // GX, CX and GMU block resets
     return false;
 }
 int wr(void *, unsigned w, uint32_t off, uint32_t value) {
-    if (w >= GPB_WINDOWS || !gVa[w] || off >= kLen[w] || (off & 3) || !writable(w, off)) return -1;
+    if (w >= GPB_WINDOWS || !gVa[w] || off >= kLen[w] || (off & 3) || !writable(w, off) || !powerGate()) return -1;
+    const unsigned mark = pipa_crumb_begin(PIPA_CRUMB_GPU, (0x10 + w) | PIPA_CRUMB_WRITE, off, value);
     *reinterpret_cast<volatile uint32_t *>(gVa[w] + off) = value;
     __asm__ volatile("dsb sy" ::: "memory");
+    pipa_crumb_end(mark, value);
     return 0;
 }
 
@@ -242,13 +270,17 @@ NativeAdrenoGmuContextReport native_gpu_gmu_context;
 void contextProgress(uint32_t step) {native_gpu_step = 80 + step;}
 volatile uint8_t *gWin[A650GmuWindows];
 int gmuRead(void *, unsigned w, size_t at, uint32_t *out) {
-    if (w >= A650GmuWindows || !gWin[w] || (at & 3) || at + 4 > gDevice.io.bytes[w]) return 1;
+    if (w >= A650GmuWindows || !gWin[w] || (at & 3) || at + 4 > gDevice.io.bytes[w] || !powerGate()) return 1;
+    const unsigned mark = pipa_crumb_begin(PIPA_CRUMB_GMU, w, uint32_t(at), 0);
     *out = *reinterpret_cast<volatile uint32_t *>(gWin[w] + at);
+    pipa_crumb_end(mark, *out);
     return 0;
 }
 int gmuWrite(void *, unsigned w, size_t at, uint32_t value) {
-    if (w >= A650GmuWindows || !gWin[w] || (at & 3) || at + 4 > gDevice.io.bytes[w]) return 1;
+    if (w >= A650GmuWindows || !gWin[w] || (at & 3) || at + 4 > gDevice.io.bytes[w] || !powerGate()) return 1;
+    const unsigned mark = pipa_crumb_begin(PIPA_CRUMB_GMU, w | PIPA_CRUMB_WRITE, uint32_t(at), value);
     *reinterpret_cast<volatile uint32_t *>(gWin[w] + at) = value;
+    pipa_crumb_end(mark, value);
     return 0;
 }
 int gmuBarrier(void *) {__asm__ volatile("dsb sy" ::: "memory"); return 0;}
@@ -268,7 +300,7 @@ void gmuColdStart(const gpb_result &r, const gpb_gmu_clock_on &o) {
     }
     if (o.step != 5 || o.failed || r.smmu != GPB_DONE || r.smr_valid || gDbRc[0] || gDbRc[1] || gDbRc[2] || gDbRc[4] || gDbRc[5] ||
         gDbRc[6] || gDbRc[7] || native_gpu_gmu_state.sysreset != 1) {
-        snprintf(ctx, cap, "GMUCTX skipped: clocks %u/%d smmu %s smr %u cmddb %d%d%d%d%d%d%d gmu reset %08x", o.step, o.failed,
+        snprintf(ctx, cap, "GMUCTX skip %u/%d %s %u db %d%d%d%d%d%d%d %x", o.step, o.failed,
                  gpb_state_text(r.smmu), r.smr_valid, gDbRc[0], gDbRc[1], gDbRc[2], gDbRc[4], gDbRc[5], gDbRc[6], gDbRc[7],
                  native_gpu_gmu_state.sysreset);
         changed();
@@ -374,6 +406,59 @@ uint32_t gpuRead(uint32_t dword) {
 // default (the DDR stays at its top level: more power while the tablet idles); pipa-ddr-vote=0 leaves the UEFI's level. The result
 // goes to the row after the CP's state (kRowHang2), which a hang would reuse.
 extern "C" uint64_t ml_io_map(uint64_t phys_addr, uint64_t size);
+// The application processor's RSC, DRV 2, mapped by the first vote; used again by pipa_sleep_ddr with interrupts masked.
+volatile uint32_t *gDdrDrv;
+uint32_t gDdrAddrs[3];   // MC0, SH0, ACV
+constexpr uint32_t kBcmTop = (1u << 30) | (1u << 29) | (0x3fffu << 14) | 0x3fffu, kAcvOn = (1u << 30) | (1u << 29) | 0x8u;
+
+// One active-only request of the three BCM votes through an idle active TCS. 0 done; -1 no TCS; -2 not completed in 10 ms.
+int rpmhSend(const uint32_t *addrs, const uint32_t *datas, unsigned count, unsigned *tcsUsed, unsigned *pollsUsed, uint32_t *status) {
+    volatile uint32_t *drv = gDdrDrv;
+    auto r = [&](uint32_t off) {return drv[off / 4];};
+    auto w = [&](uint32_t off, uint32_t v) {drv[off / 4] = v; __asm__ volatile("dsb sy" ::: "memory");};
+    const uint32_t config = r(0x0C);                                   // DRV_PRNT_CHLD_CONFIG
+    const uint32_t tcsCount = (config >> 12) & 0x3f, perTcs = (config >> 27) & 0x1f;   // drv-id 2: bits 17:12; NCPT bits 31:27
+    constexpr uint32_t kTcsBase = 0xd00, kTcsStride = 672, kCmdStride = 20;
+    auto tcs = [&](unsigned id, uint32_t reg) {return kTcsBase + kTcsStride * id + reg;};
+    unsigned id = 0;
+    for (; id < 2; ++id) if (r(tcs(id, 0x18))) break;                 // RSC_DRV_STATUS nonzero: idle
+    if (id == 2 || tcsCount < 2 || perTcs < count) return -1;
+    const unsigned mark = pipa_crumb_begin(PIPA_CRUMB_POWER, 1, addrs[0], datas[0]);
+    w(tcs(id, 0x1C), 0);                                                // RSC_DRV_CMD_ENABLE
+    w(kTcsBase + 0x00, r(kTcsBase + 0x00) | (1u << id));                 // RSC_DRV_IRQ_ENABLE: the completion latches in IRQ_STATUS
+    for (unsigned c = 0; c < count; ++c) {
+        w(tcs(id, 0x30) + kCmdStride * c, 8u | (1u << 16) | (1u << 8));  // MSGID: length 8, write, response required
+        w(tcs(id, 0x34) + kCmdStride * c, addrs[c]);
+        w(tcs(id, 0x38) + kCmdStride * c, datas[c]);
+    }
+    w(tcs(id, 0x1C), (1u << count) - 1);
+    uint32_t control = r(tcs(id, 0x14));                                 // RSC_DRV_CONTROL: AMC trigger off, AMC off, AMC on, trigger
+    control &= ~(1u << 24); w(tcs(id, 0x14), control);
+    control &= ~(1u << 16); w(tcs(id, 0x14), control);
+    w(tcs(id, 0x14), 1u << 16);
+    w(tcs(id, 0x14), (1u << 16) | (1u << 24));
+    unsigned polls = 0;
+    for (; polls < 2000 && !(r(kTcsBase + 0x04) & (1u << id)); ++polls) IODelay(5);   // RSC_DRV_IRQ_STATUS
+    for (unsigned c = 0; c < count; ++c) status[c] = r(tcs(id, 0x3C) + kCmdStride * c);
+    w(kTcsBase + 0x08, 1u << id);                                        // RSC_DRV_IRQ_CLEAR
+    pipa_crumb_end(mark, polls);
+    w(tcs(id, 0x1C), 0);
+    w(kTcsBase + 0x00, r(kTcsBase + 0x00) & ~(1u << id));
+    *tcsUsed = id;
+    *pollsUsed = polls;
+    return polls < 2000 ? 0 : -2;
+}
+int rpmhSendDdr(const uint32_t datas[3], unsigned *tcsUsed, unsigned *pollsUsed, uint32_t status[3]) {
+    return rpmhSend(gDdrAddrs, datas, 3, tcsUsed, pollsUsed, status);
+}
+
+// Test votes for a sleep (kern.pipa_sleep_votes): up to 12 command-database resources, each with the value sent as the sleep begins
+// and the value sent back at the wake. Nothing is sent until the owner sets them.
+struct SleepVote {uint32_t address, low, high;};
+SleepVote *gVotes;   // 12, allocated at the first set: the kernel's static data has no room to spare
+unsigned gVoteCount;
+unsigned gFullCount;   // commands of the full sleep table that the command database resolved
+
 void rpmhVoteDdr() {
     unsigned vote = 1;
     PE_parse_boot_argn("pipa-ddr-vote", &vote, sizeof vote);
@@ -384,44 +469,19 @@ void rpmhVoteDdr() {
     if (!mc0 || !sh0 || !acv) {snprintf(row, cap, "DDRV no BCM addresses %x %x %x", mc0, sh0, acv); changed(); return;}
     volatile uint32_t *drv = (volatile uint32_t *)(uintptr_t)ml_io_map(0x18220000, 0x10000);
     if (!drv) {snprintf(row, cap, "DDRV no mapping"); changed(); return;}
-    auto r = [&](uint32_t off) {return drv[off / 4];};
-    auto w = [&](uint32_t off, uint32_t v) {drv[off / 4] = v; __asm__ volatile("dsb sy" ::: "memory");};
-    const uint32_t config = r(0x0C);                                   // DRV_PRNT_CHLD_CONFIG
-    const uint32_t tcsCount = (config >> 12) & 0x3f, perTcs = (config >> 27) & 0x1f;   // drv-id 2: bits 17:12; NCPT bits 31:27
-    constexpr uint32_t kTcsBase = 0xd00, kTcsStride = 672, kCmdStride = 20;
-    auto tcs = [&](unsigned id, uint32_t reg) {return kTcsBase + kTcsStride * id + reg;};
-    unsigned id = 0;
-    for (; id < 2; ++id) if (r(tcs(id, 0x18))) break;                 // RSC_DRV_STATUS nonzero: idle
-    if (id == 2 || tcsCount < 2 || perTcs < 3) {
-        snprintf(row, cap, "DDRV refused: config %08x (tcs %u, cmds %u), status %08x %08x", config, tcsCount, perTcs, r(tcs(0, 0x18)),
-                 r(tcs(1, 0x18)));
+    gDdrDrv = drv;
+    gDdrAddrs[0] = mc0; gDdrAddrs[1] = sh0; gDdrAddrs[2] = acv;
+    const uint32_t datas[3] = {kBcmTop, kBcmTop, kAcvOn};
+    unsigned id = 0, polls = 0;
+    uint32_t status[3] = {};
+    const int rc = rpmhSendDdr(datas, &id, &polls, status);
+    if (rc == -1) {
+        snprintf(row, cap, "DDRV refused: config %08x", drv[0x0C / 4]);
         changed();
         return;
     }
-    const uint32_t top = (1u << 30) | (1u << 29) | (0x3fffu << 14) | 0x3fffu, acvOn = (1u << 30) | (1u << 29) | 0x8u;
-    const uint32_t addrs[3] = {mc0, sh0, acv}, datas[3] = {top, top, acvOn};
-    w(tcs(id, 0x1C), 0);                                                // RSC_DRV_CMD_ENABLE
-    w(kTcsBase + 0x00, r(kTcsBase + 0x00) | (1u << id));                 // RSC_DRV_IRQ_ENABLE: the completion latches in IRQ_STATUS
-    for (unsigned c = 0; c < 3; ++c) {
-        w(tcs(id, 0x30) + kCmdStride * c, 8u | (1u << 16) | (1u << 8));  // MSGID: length 8, write, response required
-        w(tcs(id, 0x34) + kCmdStride * c, addrs[c]);
-        w(tcs(id, 0x38) + kCmdStride * c, datas[c]);
-    }
-    w(tcs(id, 0x1C), 7);
-    uint32_t control = r(tcs(id, 0x14));                                 // RSC_DRV_CONTROL: AMC trigger off, AMC off, AMC on, trigger
-    control &= ~(1u << 24); w(tcs(id, 0x14), control);
-    control &= ~(1u << 16); w(tcs(id, 0x14), control);
-    w(tcs(id, 0x14), 1u << 16);
-    w(tcs(id, 0x14), (1u << 16) | (1u << 24));
-    unsigned polls = 0;
-    for (; polls < 2000 && !(r(kTcsBase + 0x04) & (1u << id)); ++polls) IODelay(5);   // RSC_DRV_IRQ_STATUS
-    uint32_t status[3];
-    for (unsigned c = 0; c < 3; ++c) status[c] = r(tcs(id, 0x3C) + kCmdStride * c);
-    w(kTcsBase + 0x08, 1u << id);                                        // RSC_DRV_IRQ_CLEAR
-    w(tcs(id, 0x1C), 0);
-    w(kTcsBase + 0x00, r(kTcsBase + 0x00) & ~(1u << id));
-    snprintf(row, cap, "DDRV tcs %u of %u (%u cmds) polls %u cmd status %05x %05x %05x | aux mc0 %02x%02x%02x%02x w%u", id, tcsCount,
-             perTcs, polls, status[0], status[1], status[2], gDbFound[5].aux_bytes > 3 ? gDbFound[5].aux[3] : 0,
+    snprintf(row, cap, "DDRV tcs %u polls %u cmd status %05x %05x %05x | aux mc0 %02x%02x%02x%02x w%u", id, polls, status[0],
+             status[1], status[2], gDbFound[5].aux_bytes > 3 ? gDbFound[5].aux[3] : 0,
              gDbFound[5].aux_bytes > 2 ? gDbFound[5].aux[2] : 0, gDbFound[5].aux_bytes > 1 ? gDbFound[5].aux[1] : 0,
              gDbFound[5].aux_bytes ? gDbFound[5].aux[0] : 0,
              gDbFound[5].aux_bytes > 5 ? gDbFound[5].aux[4] | gDbFound[5].aux[5] << 8 : 0);
@@ -454,7 +514,7 @@ void gxOn() {
 
 // Mode 9. GPU register access for NativeAdreno (dword indices) through the GPU window.
 extern "C" {
-extern volatile uint32_t native_adreno_readonly_imports_owned;
+extern volatile uint32_t native_adreno_readonly_imports_owned, native_adreno_coherent_imports;
 extern volatile uint32_t native_adreno_smmu_coherent_walk, native_adreno_wc_enabled, native_adreno_written_imports_owned,
     native_adreno_pool_mib;
 NativeAdrenoGmuContextReport native_gpu_context;
@@ -467,14 +527,18 @@ volatile uint8_t *gNbCpu[5];
 NativeAdrenoRing *gRing;
 NativeAdrenoCpInit *gCpInit;
 int naWrite(void *, uint32_t reg, uint32_t value) {
-    if (reg >= GPB_GPU_WINDOW / 4 || !gVa[GPB_WIN_GPU]) return 1;
+    if (reg >= GPB_GPU_WINDOW / 4 || !gVa[GPB_WIN_GPU] || !powerGate()) return 1;
+    const unsigned mark = pipa_crumb_begin(PIPA_CRUMB_GPU, PIPA_CRUMB_WRITE, reg, value);
     *reinterpret_cast<volatile uint32_t *>(gVa[GPB_WIN_GPU] + reg * 4) = value;
     __asm__ volatile("dsb sy" ::: "memory");
+    pipa_crumb_end(mark, value);
     return 0;
 }
 int naRead(void *, uint32_t reg, uint32_t *value) {
-    if (reg >= GPB_GPU_WINDOW / 4 || !gVa[GPB_WIN_GPU]) return 1;
+    if (reg >= GPB_GPU_WINDOW / 4 || !gVa[GPB_WIN_GPU] || !powerGate()) return 1;
+    const unsigned mark = pipa_crumb_begin(PIPA_CRUMB_GPU, 0, reg, 0);
     *value = *reinterpret_cast<volatile uint32_t *>(gVa[GPB_WIN_GPU] + reg * 4);
+    pipa_crumb_end(mark, *value);
     return 0;
 }
 int naBarrier(void *) {__asm__ volatile("dsb sy" ::: "memory"); return 0;}
@@ -486,9 +550,13 @@ uint64_t naNow(void *) {uint64_t us = 0; gmuNow(nullptr, &us); return us;}
 // 100 us, whichever is first; before that, or where it may not block, it spins 20 us (UniXNU-tb128fu, sheng int-143).
 volatile bool gIrqAttached;
 volatile uint32_t gIrqCount, gIrqSeen, gIrqLast, gIrqRepeat, gIrqMasked;
+volatile uint32_t gHangDetects;     // RBBM_INT_0 bit 23, RBBM_HANG_DETECT
+volatile bool gRestarting;          // the GPU is in reset: the interrupt handler leaves its registers alone
 int naIdle(void *) {
     if (gIrqAttached && ml_get_interrupts_enabled() && !ml_at_interrupt_context() && get_preemption_level() == 0) {
-        assert_wait_timeout(event_t(&gIrqCount), THREAD_UNINT, 100, NSEC_PER_USEC);
+        // pipa: 1 ms, not 100 us. The fence interrupt wakes the waiter (2026-12-10: irq 12,200 for 12,198 submissions), so the cap only
+        // bounds a lost interrupt; at 100 us a 2-3 ms frame woke its waiter about 24 times (290,671 timed-out polls in 25 min).
+        assert_wait_timeout(event_t(&gIrqCount), THREAD_UNINT, 1000, NSEC_PER_USEC);
         thread_block(THREAD_CONTINUE_NULL);
         native_gpu_idle_sleeps = native_gpu_idle_sleeps + 1;
     } else {
@@ -504,15 +572,74 @@ NativeAdrenoRingCache gCache{nullptr, naPublish, naAcquire};
 NativeAdrenoRingClock gClock{nullptr, naNow, naIdle};
 void gw(uint32_t dword, uint32_t value) {naWrite(nullptr, dword, value);}
 void gw64(uint32_t dword, uint64_t value) {gw(dword, uint32_t(value)); gw(dword + 1, uint32_t(value >> 32));}
-uint32_t smmuRead(uint32_t at) {return *reinterpret_cast<volatile uint32_t *>(gSmmuMap->getVirtualAddress() + at);}
+uint32_t smmuRead(uint32_t at) {
+    if (!powerGate()) return 0;
+    const unsigned mark = pipa_crumb_begin(PIPA_CRUMB_GPU, 1, at, 0);
+    const uint32_t v = *reinterpret_cast<volatile uint32_t *>(gSmmuMap->getVirtualAddress() + at);
+    pipa_crumb_end(mark, v);
+    return v;
+}
 void smmuWrite(uint32_t at, uint32_t v) {
+    if (!powerGate()) return;
+    const unsigned mark = pipa_crumb_begin(PIPA_CRUMB_GPU, 1 | PIPA_CRUMB_WRITE, at, v);
     *reinterpret_cast<volatile uint32_t *>(gSmmuMap->getVirtualAddress() + at) = v;
     __asm__ volatile("dsb sy" ::: "memory");
+    pipa_crumb_end(mark, v);
 }
 uint32_t smmuBank0() {
     // IDR1: PAGESIZE (bit 31) and NUMPAGENDXB (bits 30:28): the context banks start after 2^(NUMPAGENDXB + 1) pages (0x8000 here).
     const uint32_t id1 = smmuRead(0x24);
     return ((id1 >> 31) ? 0x10000u : 0x1000u) << (((id1 >> 28) & 7) + 1);
+}
+
+// How full the GPU's shared mapping tables are and what refused a surface (kern.pipa_gpu_vm, PipaProf.c). Plain unlocked reads of counters:
+// a number can be one step old. vm: objects now/limit and peak, spans now/capacity and peak (in use plus the mapping asked for), refusals
+// by the object table and by the span table, the last span refusal as in use+wanted. cl<slot>: live objects, peak, refused allocations, last
+// refusal status and bytes, the window's highest end in MiB. imp: import calls, failed ones, the last failure's status, stage and bytes.
+// mf: the last failed map's spans/objects. ovf: window overflows per slot.
+extern "C" int pipa_gpu_vm_report(char *buf, size_t n) {
+    NativeAdrenoVm *vm = NativeAdrenoGpuContextVm();
+    int w = snprintf(buf, n, "vm obj %u/16384 pk %u span %u/%u pk %u ref obj %u span %u last %u+%u",
+        vm ? (unsigned)vm->objectCount() : 0, native_adreno_vm_peak[0], vm ? (unsigned)vm->spanCount() : 0, vm ? (unsigned)vm->capacity() : 0,
+        native_adreno_vm_peak[1], native_adreno_vm_peak[2], native_adreno_vm_peak[3], native_adreno_vm_peak[4], native_adreno_vm_peak[5]);
+    const volatile uint32_t *f = arm_smmu_4k_client_faults, *l = native_adreno_vm_locked;
+    if (w > 0 && (size_t)w < n)
+        w += snprintf(buf + w, n - w, " | page faults %u last fsr %x far %x%08x syn %x", f[0], f[1], f[3], f[2], f[4]);
+    if (l[0] && w > 0 && (size_t)w < n)
+        w += snprintf(buf + w, n - w, " | LOCKED %u status %u fsr %x far %x%08x syn %x gfsr %x", l[0], l[1], l[2], l[4], l[3], l[5], l[6]);
+    const volatile uint32_t *run = native_adreno_contiguous;             // searches for a contiguous run: failed, left out, smallest failed, pause
+    if (run[0] && w > 0 && (size_t)w < n)
+        w += snprintf(buf + w, n - w, " | runs none %u skipped %u from %u KiB pause %u s", run[0], run[1], run[2] >> 10, run[3] / 1000);
+    const volatile uint32_t *t = native_adreno_table_switches;
+    if (w > 0 && (size_t)w < n)
+        w += snprintf(buf + w, n - w, " | maps %u mode %u check %x tcr %x cp %u cpu %u fail %x", t[2], t[3], t[4], t[5], t[0], t[1], t[6]);
+    for (unsigned i = 0; i < 9 && w > 0 && (size_t)w < n; ++i) {
+        const volatile uint32_t *c = native_adreno_client_stats[i];
+        if (!c[1] && !c[2]) continue;
+        w += snprintf(buf + w, n - w, " | cl%u %u pk %u ref %u st %x b %u end %u", i, c[0], c[1], c[2], c[3], c[4], c[5]);
+    }
+    if (w > 0 && (size_t)w < n)
+        w += snprintf(buf + w, n - w, " | imp %llu fail %llu st %x stage %llu b %llu mf %u/%u",
+            (unsigned long long)native_adreno_import_diag[0], (unsigned long long)native_adreno_import_diag[1],
+            (unsigned)native_adreno_import_diag[2], (unsigned long long)native_adreno_import_diag[3],
+            (unsigned long long)native_adreno_import_diag[4], native_adreno_map_fail[5][0], native_adreno_map_fail[5][1]);
+    for (unsigned i = 0; i < 8 && w > 0 && (size_t)w < n; ++i)
+        if (native_adreno_window_overflow[i][0])
+            w += snprintf(buf + w, n - w, " | ovf%u %u last %uKiB end %uMiB", i, native_adreno_window_overflow[i][0],
+                native_adreno_window_overflow[i][1], native_adreno_window_overflow[i][2]);
+    return w;
+}
+// CPU TLB flushes are broadcast to every agent of the inner shareable domain, and DSB ISH waits for all of them. sCR0.PTM (bit 12) and
+// VMIDPNE (11) take an SMMU out of it, as Linux's arm_smmu_device_reset does ("Disable TLB broadcasting"); the firmware leaves both clear.
+// This SMMU's own TLB is invalidated through its registers (TLBIALL below and in NativeAdrenoVm). PipaProf.c, kern.pipa_tlb.
+extern "C" int pipa_gpu_smmu_private(int on, uint32_t *value) {
+    if (!gSmmuMap) return -1;
+    if (on >= 0) {
+        const uint32_t cr0 = smmuRead(0);
+        smmuWrite(0, on ? cr0 | 0x1800u : cr0 & ~0x1800u);
+    }
+    *value = smmuRead(0);
+    return 0;
 }
 
 // The GPU's context: bank 0 (arm-smmu-qcom gives the GPU bank 0), the four streams of iommus <0 0x401> (stream 0 under the mask
@@ -531,6 +658,11 @@ bool gpuContext() {
     unsigned readOnlyOwned = 1;
     PE_parse_boot_argn("pipa-gpu-ro-own", &readOnlyOwned, sizeof readOnlyOwned);
     native_adreno_readonly_imports_owned = readOnlyOwned ? 1 : 0;
+    // The GPU reads the read-only imports through the CPU caches (proved 2026-12-26 with tools/pipa-bench/gpu-coherent.m: no stale line in
+    // 28.8 million just rewritten, against stale data in every round without); pipa-gpu-coherent=0 brings the cleaning back.
+    unsigned coherent = 1;
+    PE_parse_boot_argn("pipa-gpu-coherent", &coherent, sizeof coherent);
+    native_adreno_coherent_imports = coherent <= 2 ? coherent : 1;
     // MiB, the BO pool taken before memory fragments; pipa-gpu-pool=0 for scattered BOs only. 768 since Turnip keeps freed BOs for reuse
     // (tu_knl_darwin.cc BO cache, up to 48 MiB): at 384 the pool ran at 340 of 384 MiB without it (2026-10-25), and a BO past the pool is
     // scattered pages whose write-combine change and its undoing cost milliseconds each.
@@ -997,11 +1129,13 @@ bool leaveSecure() {
 // RBBM_INT_CLEAR_CMD before anything else, so the level line drops before the EOI; the same status 100000 times in a row masks
 // the GPU interrupts. Each interrupt wakes the fence waiters (naIdle).
 void gpuIrq(void *) {
+    if (gRestarting) return;
     const uint32_t status = gpuRead(0x201);
     if (status) gw(0x37, status);
     gIrqRepeat = (status == gIrqLast && !(status & (1u << 20))) ? gIrqRepeat + 1 : 0;
     gIrqLast = status;
     gIrqSeen = gIrqSeen | status;
+    if (status & (1u << 23)) gHangDetects = gHangDetects + 1;
     gIrqCount = gIrqCount + 1;
     if (gIrqRepeat > 100000) {gw(0x38, 0); gIrqMasked = 1;}
     thread_wakeup(event_t(&gIrqCount));
@@ -1037,6 +1171,41 @@ bool gpuInterrupt() {
 NativeAdrenoAbiDeviceInfo kDeviceInfo = {0x06050002u, 0x120000u, 0, 0x1fffffffff000ull, 0x20000000ull, 0x60000000ull,
                                          16, 6, 1, 4, NativeAdrenoDeviceClientIova, 0};
 NativeAdrenoSubmit *gSubmit;
+// pipa direct scanout (NativeLegacyDisplay.cpp): the newest fence the shared ring handed out when a swap arrives (the compositor's
+// render was submitted before its swap), and whether the CP has passed it. 0 = nothing submitted yet, which counts as done.
+// Wrap-safe compare; the peek never poisons the ring (NativeAdrenoRing::peekCompleted).
+extern "C" uint32_t pipa_gpu_last_fence(void) {return gRing ? gRing->lastSubmitted() : 0;}
+extern "C" int pipa_gpu_fence_done(uint32_t fence)
+{
+    if (!gRing || !fence || gRing->poisoned()) return 1;
+    return int32_t(gRing->peekCompleted() - fence) >= 0;
+}
+// The display's fence hooks (UniXNU drivers/GopFramebuffer/NativeLegacyDisplay.cpp, weak there; the build's FirstPassWeakDefaults.c
+// answers "unknown" without these): the newest fence the shared ring handed out and the newest the CP has written. Ring-wide only, no
+// per-surface targets, so flags bit 0 tells the display to use the global fence.
+struct PipaSurfaceFenceInfo {uint32_t global_submitted, global_retired, ring_done[2], surf_target[2], recovery_epoch, detail_state, flags;};
+extern "C" bool native_adreno_fences_detail(uint32_t *submitted, uint32_t *retired, uint32_t *detail)
+{
+    if (detail) {detail[0] = detail[1] = 0; detail[2] = 3;}
+    if (!gRing || !submitted || !retired || gRing->poisoned()) return false;
+    *submitted = gRing->lastSubmitted();
+    *retired = gRing->peekCompleted();
+    if (int32_t(*retired - *submitted) > 0) *retired = *submitted;   // the CP's word can be ahead of seqno_ for a moment (submit order)
+    if (detail) detail[2] = 2;
+    return true;
+}
+extern "C" bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) {return native_adreno_fences_detail(submitted, retired, nullptr);}
+extern "C" bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, PipaSurfaceFenceInfo *info)
+{
+    if (!info) return false;
+    *info = {};
+    uint32_t detail[3];
+    if (!native_adreno_fences_detail(&info->global_submitted, &info->global_retired, detail)) {info->detail_state = detail[2]; return false;}
+    info->ring_done[0] = info->ring_done[1] = info->global_retired;
+    info->detail_state = 2;
+    info->flags = 1;
+    return true;
+}
 NativeAdrenoTimer *gTimer;
 NativeAdrenoTimeIo gTimerIo{nullptr, naRead};
 extern "C" {
@@ -1061,7 +1230,7 @@ bool publish() {
     kDeviceInfo.gmem_base = gUcheGmem16M ? 0x1000000 : 0;
     p[0] = uint32_t(gSubmit->attach(vm, gRing));
     p[1] = uint32_t(gTimer->attach(&gTimerIo, NativeAdrenoTimeCp));
-    p[2] = uint32_t(native_adreno_publish(vm, gSubmit, gRing, &gClock, p[1] ? nullptr : gTimer, &kDeviceInfo, 31,
+    p[2] = uint32_t(native_adreno_publish(vm, gSubmit, gRing, &gClock, p[1] ? nullptr : gTimer, &kDeviceInfo, 32 /* windows reach 3 GiB */,
                                           native_gpu_context.output_bits));
     publishRow(p[0] || p[2] ? "failed" : "ok");
     return !p[0] && !p[2];
@@ -1220,7 +1389,12 @@ bool metal() {
     IOService *accelerator = native_adreno_accelerator_allocate();
     if (!accelerator) return stop(kIOReturnNoMemory);
     if (!accelerator->init()) {accelerator->release(); return stop(kIOReturnError);}
-    accelerator->setProperty("MetalPluginName", "NativeAdrenoMetal");
+    // pipa-metal-v2=1: Metal discovery loads NativeAdrenoMetalV2.bundle (UniXNU NativeMetal: AIR -> ir3 and its own
+    // A6XX PM4, no metal2vulkan/Turnip; knowledge/NATIVE-METAL-PLAN.md Phase 5). Unset or 0 keeps NativeAdrenoMetal
+    // (metal2vulkan + Turnip), so one boot argument switches back. Both talk to this same ABI v2 service.
+    uint32_t metalV2 = 0;
+    PE_parse_boot_argn("pipa-metal-v2", &metalV2, sizeof metalV2);
+    accelerator->setProperty("MetalPluginName", metalV2 ? "NativeAdrenoMetalV2" : "NativeAdrenoMetal");
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     accelerator->setProperty("NativeSandboxGrantProcess",
         "WindowServer,loginwindow,Dock,Finder,ControlCenter,NotificationCenter,Setup Assistant,"
@@ -1308,6 +1482,328 @@ void hangRows(unsigned t) {
     changed();
 }
 
+// The GPU's restart after a hang, as Linux v6.6 a6xx_recover and a6xx_gpu_sw_reset: SQE halted, the GX side and the bus drained, the core
+// blocks reset, then hw_init, the ring, CP_ME_INIT and the secure exit as at boot. The zap shader stays authenticated and the GMU keeps
+// running (Linux also collapses the GMU's power domain; that is not done here). Runs under the driver's lock, so no other thread
+// reads GPU registers meanwhile, and the interrupt handler is held off. The two bring-up submissions take the fence numbers just below
+// `completed`, so the replayed jobs keep theirs.
+struct RestartReport {uint32_t step, haltGx, haltClient, haltArb, status0, rptr, resumed, us, light;};
+RestartReport gRestart;
+// A hung shader never lets the GX side drain, and RBBM_SW_RESET_CMD then leaves a half-finished transfer in the bus interface, which that
+// reset does not reach: the SQE cannot fetch its first instruction (2026-12-26, Weather: halt acknowledged 0/1/1, CP_ME_INIT timed out).
+// Linux takes the power away instead: a6xx_gmu_force_off, GX and CX collapsed (a6xx_recover waits for the CX GDSC), then
+// a6xx_gmu_resume's cold start. The GPU SMMU loses its state with CX: its live registers are put back as they were. The zap shader stays
+// authenticated (Linux loads it once per boot).
+struct CycleReport {uint32_t runs, failed, step, tcs, gxOff, cxOff, gx[3], cx[3], cold, gxStatus, how, us;};      // how: CX off 1 by itself, 2 after the block resets, 3 not even then
+
+CycleReport gCycle;
+volatile bool gCycleAsked, gDirtyAsked;
+struct SmmuSaved {uint32_t cr0, acr, smrs, banks, page, smr[128], s2cr[128], cbar[128], cba2r[128], bank[2][10];};
+SmmuSaved *gSmmuSaved;
+constexpr uint32_t kBankRegs[10] = {0x4, 0x10, 0x30, 0x20, 0x24, 0x28, 0x2c, 0x34, 0x38, 0x3c};   // ACTLR TCR2 TCR TTBR0 TTBR1 CONTEXTIDR MAIR0/1
+uint32_t gBankSctlr[2];
+bool smmuSave() {
+    if (!gSmmuSaved) return false;
+    SmmuSaved &m = *gSmmuSaved;
+    const uint32_t id1 = smmuRead(0x24), bank0 = smmuBank0();
+    m.page = (id1 >> 31) ? 0x10000 : 0x1000;
+    m.banks = id1 & 0xff; m.smrs = smmuRead(0x20) & 0xff;
+    if (!m.banks || m.banks > 128 || m.smrs > 128 || bank0 + 2 * m.page > kSmmuWindow) return false;
+    m.cr0 = smmuRead(0); m.acr = smmuRead(0x10);
+    for (uint32_t i = 0; i < m.smrs; ++i) {m.smr[i] = smmuRead(0x800 + 4 * i); m.s2cr[i] = smmuRead(0xc00 + 4 * i);}
+    for (uint32_t i = 0; i < m.banks; ++i) {m.cbar[i] = smmuRead(m.page + 4 * i); m.cba2r[i] = smmuRead(m.page + 0x800 + 4 * i);}
+    for (uint32_t b = 0; b < 2; ++b) {
+        gBankSctlr[b] = smmuRead(bank0 + b * m.page);
+        for (uint32_t i = 0; i < 10; ++i) m.bank[b][i] = smmuRead(bank0 + b * m.page + kBankRegs[i]);
+    }
+    return (gBankSctlr[0] & 1) && (gBankSctlr[1] & 1);
+}
+void smmuRestore() {
+    const SmmuSaved &m = *gSmmuSaved;
+    const uint32_t bank0 = smmuBank0();
+    if (smmuRead(0x10) != m.acr) smmuWrite(0x10, m.acr);
+    smmuWrite(0x48, smmuRead(0x48));                                    // sGFSR
+    for (uint32_t b = 0; b < 2; ++b) {
+        const uint32_t at = bank0 + b * m.page;
+        smmuWrite(at, 0);
+        smmuWrite(m.page + 0x800 + 4 * b, m.cba2r[b]);                  // CBA2R first: it picks the format of the rest
+        smmuWrite(m.page + 4 * b, m.cbar[b]);
+        for (uint32_t i = 0; i < 10; ++i) smmuWrite(at + kBankRegs[i], m.bank[b][i]);
+        smmuWrite(at + 0x58, ~0u);                                      // FSR
+        smmuWrite(at + 0x618, 0); smmuWrite(at + 0x7f0, 0);             // TLBIALL, TLBSYNC
+        for (unsigned i = 0; i < 1000 && (smmuRead(at + 0x7f4) & 1); ++i) IODelay(1);
+        smmuWrite(at, gBankSctlr[b]);
+    }
+    for (uint32_t i = 0; i < m.smrs; ++i) {smmuWrite(0xc00 + 4 * i, m.s2cr[i]); smmuWrite(0x800 + 4 * i, m.smr[i]);}
+    smmuWrite(0, m.cr0);
+}
+uint32_t ccRead(uint32_t off) {uint32_t v = 0; rd(nullptr, GPB_WIN_GPUCC, off, &v); return v;}
+void ccWrite(uint32_t off, uint32_t v) {wr(nullptr, GPB_WIN_GPUCC, off, v);}
+bool spinBit(uint32_t reg, uint32_t bit, uint32_t *seen);
+IOReturn gpuPowerCycleSteps() {
+    CycleReport &c = gCycle;
+    ++c.runs;
+    const uint32_t runs = c.runs, failed = c.failed;
+    c = {}; c.runs = runs; c.failed = failed + 1;                       // taken back at the end
+    const uint64_t began = naNow(nullptr);
+    c.step = 1;
+    if (!gColdOk || !smmuSave()) return kIOReturnNotReady;
+    c.step = 2;                                                         // a6xx_gmu_force_off
+    gmuWrite(nullptr, A650GmuCore, 0x50c3 * 4, 0);                      // PWR_COL_KEEPALIVE
+    gmuWrite(nullptr, A650GmuCore, 0x9306 * 4, ~0u);                    // AO_HOST_INTERRUPT_MASK
+    gmuWrite(nullptr, A650GmuCore, 0x5193 * 4, ~0u);                    // GMU2HOST_INTR_MASK
+    static const uint32_t tcs[4] = {0x346, 0x3ee, 0x496, 0x53e};        // no RPMh vote of the GMU's on its way
+    for (unsigned t = 0; t < 4; ++t) for (unsigned i = 0; i < 100; ++i) {
+        uint32_t v = 0;
+        if (!gmuRead(nullptr, A650GmuRscc, tcs[t] * 4, &v) && (v & 1)) {c.tcs |= 1u << t; break;}
+        IODelay(100);
+    }
+    gmuWrite(nullptr, A650GmuCore, 0x9314 * 4, 7);                      // AHB_FENCE_STATUS_CLR
+    gmuWrite(nullptr, A650GmuCore, 0x9310 * 4, 0);                      // AO_AHB_FENCE_CTRL
+    gmuBarrier(nullptr);
+    gmuWrite(nullptr, A650GmuCore, 0x5000 * 4, 1);                      // CM3_SYSRESET
+    gmuBarrier(nullptr);
+    uint32_t seen = 0;
+    gw(kGbifHalt, 1); spinBit(kGbifHaltAck, 1, &seen);                  // whatever still drains, drains now
+    gw(kGbifHalt, 2); spinBit(kGbifHaltAck, 2, &seen);
+    gw(0x43, 1); (void)gpuRead(0x43); IODelay(101);                     // RBBM_SW_RESET_CMD, held
+    c.step = 3;
+    gPowerOwner = current_thread();
+    __asm__ volatile("dsb sy" ::: "memory");
+    IOSleep(2);                                                         // an access already past the gate ends
+    c.gx[0] = ccRead(GPB_CC_GX_GDSCR); c.cx[0] = ccRead(GPB_CC_CX_GDSCR);
+    ccWrite(GPB_CC_GX_GDSCR, c.gx[0] | GPB_GDSC_SW_COLLAPSE);
+    IODelay(1);
+    for (unsigned i = 0; i < 200 && !c.gxOff; ++i) {                    // POLL_CFG_GDSCR: bit 15 of GDSCR + 4, power-down complete
+        if (ccRead(GPB_CC_GX_GDSCR + 4) & (1u << 15)) c.gxOff = i + 1; else IODelay(10);
+    }
+    c.gx[1] = ccRead(GPB_CC_GX_GDSCR);
+    c.step = 4;
+    static const uint32_t clocks[] = {GPB_CC_CX_GMU_CLK, GPB_CC_CXO_CLK, GPB_CC_SMMU_VOTE_CLK, GPB_CC_AHB_CLK};
+    for (uint32_t off : clocks) ccWrite(off, ccRead(off) & ~GPB_CBCR_ENABLE);
+    ccWrite(GPB_CC_CX_GDSCR, c.cx[0] | GPB_GDSC_SW_COLLAPSE);
+    IODelay(1);
+    // GDS_HW_CTRL shows "off" at once even if CX stays up, so GDSCR has to agree. A transfer that never ends keeps CX up (seen
+    // 2026-12-26 with the core reset in the middle of its traffic): then the block resets of GX, the GMU and CX end it.
+    auto cxDown = [&] {
+        for (unsigned i = 0; i < 5000; ++i, IODelay(10))
+            if (!gpb_gdsc_on(ccRead(GPB_CC_CX_GDS_HW_CTRL)) && !gpb_gdsc_on(ccRead(GPB_CC_CX_GDSCR))) {c.cxOff = i + 1; return true;}
+        return false;
+    };
+    c.how = 1;
+    if (!cxDown()) {
+        static const uint32_t resets[] = {0x1008, 0x111c, 0x1068};
+        for (uint32_t off : resets) ccWrite(off, ccRead(off) | 1);
+        IODelay(1000);
+        c.how = cxDown() ? 2 : 3;
+        for (uint32_t off : resets) ccWrite(off, ccRead(off) & ~1u);
+    }
+    c.cx[1] = ccRead(GPB_CC_CX_GDSCR);
+    IOSleep(2);
+    c.step = 5;                                                         // from here on as at boot
+    static gpb_result power;
+    static gpb_gmu_clock_on clock;
+    const gpb_io io = {nullptr, rd, wr, delayUs};
+    unsigned have = 0;
+    for (unsigned w = 0; w < GPB_WINDOWS; ++w) if (gVa[w]) have |= 1u << w;
+    powerRun(&io, 3, have & ~(1u << GPB_WIN_GPU), &power);
+    c.cx[2] = power.cx_gdscr;
+    if (power.cx_gdscr & GPB_GDSC_SW_COLLAPSE) ccWrite(GPB_CC_CX_GDSCR, power.cx_gdscr & ~GPB_GDSC_SW_COLLAPSE);   // it never went off
+    if (!gpb_gdsc_on(power.cx_gdscr) || power.smmu != GPB_DONE) return kIOReturnNotPermitted;
+    c.step = 6;
+    powerClocks(&io, &power, &clock);
+    if (clock.step != 5 || clock.failed) return kIOReturnNotPermitted;
+    c.step = 7;
+    smmuRestore();
+    c.step = 8;
+    gDevice = {};
+    gDevice.io = {nullptr, {A650_GMU_CORE_BYTES, A650_GMU_RSCC_BYTES, A650_GMU_PDC_BYTES}, gmuRead, gmuWrite, gmuBarrier};
+    gDevice.services = {nullptr, gmuNow, gmuWait};
+    const A650GmuStartupLimits limits = {1000, 100, 50000, 2000000};
+    c.cold = A650GmuColdStart(&gDevice, &gConfig, &gStartup, &limits, &gCold);
+    if (c.cold) return kIOReturnNotPermitted;
+    c.step = 9;
+    unsigned perf = 7;
+    PE_parse_boot_argn("pipa-gpu-perf", &perf, sizeof perf);
+    if (perf < 1 || perf > 7) perf = 7;
+    c.gxStatus = A650GmuPowerGx(&gDevice, perf, &native_gpu_gx);
+    c.gx[2] = ccRead(GPB_CC_GX_GDSCR);
+    if (c.gxStatus || !native_gpu_gx.gx_on) return kIOReturnNotPermitted;
+    c.step = 10;
+    gPowerOwner = nullptr;
+    c.failed = failed;
+    c.us = uint32_t(naNow(nullptr) - began);
+    return kIOReturnSuccess;
+}
+bool spinBit(uint32_t reg, uint32_t bit, uint32_t *seen) {
+    for (unsigned i = 0; i < 10000; ++i) {
+        *seen = gpuRead(reg);
+        if (*seen & bit) return true;
+        IODelay(1);
+    }
+    return false;
+}
+IOReturn gpuPowerCycle() {
+    const IOReturn status = gpuPowerCycleSteps();
+    // It stopped half way: the gate stays shut for every thread, this one included, as any later access could hang the bus.
+    if (gPowerOwner) gPowerOwner = reinterpret_cast<thread_t>(uintptr_t(1));
+    return status;
+}
+IOReturn gpuRestartTail(NativeAdrenoRing *ring, uint32_t completed, uint32_t scache);
+IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
+    RestartReport &r = gRestart;
+    r = {};
+    const uint64_t began = naNow(nullptr);
+    if (completed < 3) return kIOReturnNotReady;
+    const uint32_t scache = gpuRead(0x3c02);                            // GBIF_SCACHE_CNTL1
+    r.step = 1;
+    gw(0x38, 0);                                                        // RBBM_INT_0_MASK
+    gRestarting = true;
+    IODelay(100);                                                       // a handler that already runs on another CPU ends
+    gw(0x808, 3);                                                       // CP_SQE_CNTL: halt the microcode
+    r.step = 2;
+    const bool cycle = gCycleAsked, dirty = gDirtyAsked;                // dirty: a test, the reset in the middle of the traffic
+    gCycleAsked = gDirtyAsked = false;
+    if (!dirty) {
+        gw(kRbbmGbifHalt, 1); spinBit(kRbbmGbifHaltAck, 1, &r.haltGx);
+        gw(kGbifHalt, 1); spinBit(kGbifHaltAck, 1, &r.haltClient);
+        gw(kGbifHalt, 2); spinBit(kGbifHaltAck, 2, &r.haltArb);
+        gw(kGbifHalt, 0);
+    }
+    if (cycle || (!dirty && (!(r.haltGx & 1) || !(r.haltArb & 2)))) {
+        const IOReturn power = gpuPowerCycle();
+        r.us = uint32_t(naNow(nullptr) - began);
+        if (power) return power;                                        // the GPU's interrupt stays off
+        return gpuRestartTail(ring, completed, scache);
+    }
+    r.step = 3;
+    gw(0x43, 1); (void)gpuRead(0x43); IODelay(101);                     // RBBM_SW_RESET_CMD, at least 100 us
+    gw(0x43, 0); (void)gpuRead(0x43); IODelay(1);
+    r.step = 4;
+    // A context fault still pending or stalled: clear FSR, end the stalled transaction, then drop the bank's translations.
+    const uint32_t bank0 = smmuBank0(), fsr = smmuRead(bank0 + 0x58);
+    if (fsr) {smmuWrite(bank0 + 0x58, fsr); if (fsr & (1u << 30)) smmuWrite(bank0 + 0x8, 1);}   // CB_RESUME: terminate
+    smmuWrite(bank0 + 0x618, 0);
+    smmuWrite(bank0 + 0x7f0, 0);
+    for (unsigned i = 0; i < 1000 && (smmuRead(bank0 + 0x7f4) & 1); ++i) IODelay(1);
+    r.status0 = gpuRead(kRbbmStatus);
+    IOReturn status = gpuRestartTail(ring, completed, scache);
+    if (status) {r.light = r.step;                                      // the light restart did not take: once more, with the power off
+        gw(0x38, 0);
+        gRestarting = true;
+        IODelay(100);
+        gw(0x808, 3);
+        status = gpuPowerCycle();
+        if (!status) status = gpuRestartTail(ring, completed, scache);
+    }
+    r.us = uint32_t(naNow(nullptr) - began);
+    return status;
+}
+IOReturn gpuRestartTail(NativeAdrenoRing *ring, uint32_t completed, uint32_t scache) {
+    RestartReport &r = gRestart;
+    r.step = 5;
+    gw(0x37, ~0u);                                                      // RBBM_INT_CLEAR_CMD
+    gRestarting = false;
+    hwInit();
+    gw(0x3c02, scache);
+    gw64(0x830, gNb[0].iova);                                           // CP_SQE_INSTR_BASE
+    r.step = 6;
+    IOReturn status = ring->restart(completed - 2);
+    r.rptr = ring->readPointer();
+    if (status) return status;
+    gw(0x808, 1);
+    r.step = 7;
+    NativeAdrenoCpInit init;
+    NativeAdrenoCpInitConfig config{gNb[0].iova, 0, 1};
+    config.generation = 6;
+    uint32_t fence = 0, seen = 0;
+    status = init.run(&gRio, ring, &config, &fence);
+    if (status) return status;
+    if (ring->wait(fence, &gClock, 200000, &seen) != NativeAdrenoRingFenceComplete) return kIOReturnTimeout;
+    r.step = 8;
+    uint32_t words[2] = {};                                             // CP_SET_SECURE_MODE(0)
+    if (AdrenoPM4Type7(0x66, 1, &words[0]) != AdrenoPM4Success) return kIOReturnInternalError;
+    status = ring->submit(words, 2, &fence);
+    if (status) return status;
+    if (ring->wait(fence, &gClock, 200000, &seen) != NativeAdrenoRingFenceComplete) return kIOReturnTimeout;
+    r.step = 9;
+    r.resumed = fence;
+    return fence == completed ? kIOReturnSuccess : kIOReturnInternalError;
+}
+// The last hangs' records (NativeAdrenoSubmit::capture), kHangSlots of them, kept until the next startup.
+constexpr size_t kHangSlots = 4, kHangWords = (1u << 20) / 4;
+uint32_t *gHangRecords;
+volatile uint32_t gHangCount;
+uint32_t *hangSpace(size_t *words) {
+    *words = kHangWords;
+    if (!gHangRecords) return nullptr;
+    const uint32_t slot = gHangCount % kHangSlots;
+    gHangCount = gHangCount + 1;
+    return gHangRecords + slot * kHangWords;
+}
+// The command processor's registers alone, as Linux v6.6 a6xx_gpu_state reads them from a hung GPU. Nothing of the SP, TPL1 or RB (see heartbeat).
+size_t hangRegisters(uint32_t *out, size_t words) {
+    static const struct {uint32_t first, count;} plain[] = {{0x210, 4}, {0x800, 1}, {0x806, 2}, {0x821, 1}, {0x823, 2}, {0x8d0, 14}, {0x928, 23}, {0x942, 12}, {0x980, 2}};
+    static const struct {uint32_t addr, count;} indexed[] = {{0x908, 0x33}, {0x90a, 0x100}, {0x90c, 0x400}};    // SQE state, draw state, fetch queue
+    size_t at = 0;
+    for (const auto &r : plain) {
+        if (at + 4 + r.count > words) return at;
+        out[at++] = 1; out[at++] = r.first; out[at++] = 0; out[at++] = r.count;
+        for (uint32_t i = 0; i < r.count; ++i) out[at++] = gpuRead(r.first + i);
+    }
+    for (const auto &r : indexed) {
+        if (at + 4 + r.count > words) return at;
+        out[at++] = 1; out[at++] = r.addr; out[at++] = 1; out[at++] = r.count;
+        gw(r.addr, 0);
+        for (uint32_t i = 0; i < r.count; ++i) out[at++] = gpuRead(r.addr + 1);
+    }
+    return at;
+}
+volatile uint32_t gRestartAsked;
+uint32_t gRestarts, gRestartFailures;
+NativeAdrenoRecovery gRecovery;
+char gHungClient[20];
+void hangPoll() {
+    static unsigned enabled = 2;
+    if (enabled == 2) {
+        enabled = 1; PE_parse_boot_argn("pipa-gpu-restart", &enabled, sizeof enabled); enabled = enabled ? 1 : 0;
+        gHangRecords = static_cast<uint32_t *>(IOMallocZeroData(kHangSlots * kHangWords * 4));
+        gSmmuSaved = static_cast<SmmuSaved *>(IOMallocZeroData(sizeof(SmmuSaved)));
+        native_adreno_hang_registers = hangRegisters;
+        native_adreno_hang_space = hangSpace;
+    }
+    if (!enabled) return;
+    const bool force = gRestartAsked != 0;
+    gRestartAsked = 0;
+    static NativeAdrenoRecovery now;                                    // this thread only
+    char client[20];
+    if (!native_adreno_hang_poll(gpuRestart, nullptr, gHangDetects, force, &now, client)) return;
+    gRecovery = now;
+    strlcpy(gHungClient, client, sizeof gHungClient);
+    const RestartReport &r = gRestart;
+    if (now.status) gRestartFailures = gRestartFailures + 1; else gRestarts = gRestarts + 1;
+    thread_wakeup(event_t(&gIrqCount));
+    if (gRestarts + gRestartFailures > 50) return;                      // the log is kept across a restart: do not fill it
+    const uint32_t *s = now.state;
+    IOLog("gpu: HUNG fence %u of %u, reason %u after %u ms, client %s, ib %llx (%u buffers), queue %x, hang detects %u\n", now.fence, now.newest,
+          now.reason, now.stalled_ms, client[0] ? client : "-", (unsigned long long)now.iova, now.buffers, now.queue, gHangDetects);
+    IOLog("gpu: HUNG rbbm %08x %08x %08x %08x int %08x hwfault %x prot %x rptr %x wptr %x ib1 %x%08x+%x ib2 %x%08x+%x\n", s[0], s[1], s[2], s[3],
+          s[4], s[5], s[7], s[8], s[9], s[11], s[10], s[12], s[14], s[13], s[15]);
+    IOLog("gpu: HUNG smmu fsr %08x far %08x%08x fsynr %08x\n", now.fault[0], now.fault[2], now.fault[1], now.fault[3]);
+    IOLog("gpu: RESTART status %x step %u, halt %x/%x/%x, rbbm %08x rptr %x, replayed %u, %u us, restarts %u failed %u light %u\n", unsigned(now.status),
+          r.step, r.haltGx, r.haltClient, r.haltArb, r.status0, r.rptr, now.replayed, r.us, gRestarts, gRestartFailures, r.light);
+    const CycleReport &c = gCycle;
+    static uint32_t cyclesSeen;
+    if (c.runs != cyclesSeen)
+        IOLog("gpu: POWER %u/%u step %u %x gx %x %x %x %u cx %x %x %x %u how %u cold %u %u %u gx %u %x %u us\n",
+              c.runs, c.failed, c.step, c.tcs, c.gx[0], c.gx[1], c.gx[2], c.gxOff, c.cx[0], c.cx[1], c.cx[2], c.cxOff, c.how, c.cold,
+              gCold.load.phase, gCold.protocol_status, c.gxStatus, native_gpu_gx.gx_after, c.us);
+    cyclesSeen = c.runs;
+    if (now.status && !gPowerOwner)
+        IOLog("gpu: STUCK %x %x r %x/%x sqe %x f %x bus %x/%x fsr %x\n", gpuRead(kRbbmStatus), gpuRead(0x213), gpuRead(0x806),
+              gpuRead(0x807), gpuRead(0x808), gpuRead(0x821), gpuRead(kGbifHalt), gpuRead(kGbifHaltAck), smmuRead(smmuBank0() + 0x58));
+}
+
 // The live row, every 2 s once the device is published: interrupts (count, last status, all seen, masked), submissions (submitted,
 // completed, timeouts, poisoned), user clients opened/closed, the BO pool (MiB in use, peak, size; BOs that did not fit and fell
 // back to scattered pages, scattered BOs in all), and the GPU's busy share of the last beat in per mille. Only changed values reach
@@ -1361,11 +1857,11 @@ void hangRows(unsigned t) {
             strlcpy(native_gpu_rows[kRowFaults], line, sizeof native_gpu_rows[0]);
             changed();
         }
-        ucheRow();
+        // No ucheRow() or regDump() here: they read registers of the SP, TPL1 and RB from the CPU. With the GPU hung (hang detect 1.2 s
+        // before) the read of TPL1_NC_MODE_CNTL (0xB604) never came back and the tablet reset (2026-12-25 15:33, crash-logs/20261225-log3-stop).
+        // Only the RBBM, CP and GMU registers, which answer while the pipes are stuck, may be read while the GPU runs.
         submitRow();
-        static bool oobDumped;
-        if (!oobDumped && (gIrqSeen & (1u << 24))) {oobDumped = true; regDump("oob");}   // RBBM_INT_0 UCHE_OOB_ACCESS
-        IOSleep(2000);
+        for (unsigned i = 0; i < 4; ++i) {hangPoll(); IOSleep(500);}
     }
 }
 
@@ -1408,7 +1904,7 @@ void gpuThread(void *, wait_result_t) {
     const gpb_io io = {nullptr, rd, wr, delayUs};
     gpb_result &r = native_gpu_result;
     native_gpu_step = 10;
-    gpb_run(&io, gMode, have, &r);
+    powerRun(&io, gMode, have, &r);
     rowsBasic(r);
     if (gMode < 5) {native_gpu_step = 99; return;}
     commandDb();
@@ -1416,7 +1912,7 @@ void gpuThread(void *, wait_result_t) {
     if (gMode >= 6) {
         native_gpu_step = 70;
         gpb_gmu_clock_on &o = native_gpu_clocks;
-        gpb_gmu_clocks_on(&io, &r, &o);
+        powerClocks(&io, &r, &o);
         snprintf(native_gpu_rows[kRowClk], sizeof native_gpu_rows[0],
                  "CLK step %u failed %d polls %u/%u gpll0 %08x rcg %08x cfg %08x cx_gmu %08x",
                  o.step, o.failed, o.rcg_polls, o.branch_polls, o.vote, o.gmu_cmd, o.gmu_cfg, o.cx_gmu);
@@ -1439,6 +1935,263 @@ void gpuThread(void *, wait_result_t) {
     native_gpu_step = 99;
 }
 }  // namespace
+
+// kern.pipa_gpu_restart (PipaProf.c). 1: restart the GPU at the next check; 2: first give the CP a packet it never finishes (CP_WAIT_REG_MEM on a
+// scratch word that never gets the value), so that the check has to find the hang.
+extern "C" int pipa_gpu_restart_test(unsigned what) {
+    if (what == 3) gCycleAsked = true;                                  // with the power cycle
+    if (what == 4) gDirtyAsked = true;                                  // the core reset without the drain: leaves the bus stuck
+    if (what == 1 || what == 3 || what == 4) {gRestartAsked = 1; return 0;}
+    if (what != 2 || !gRing) return -1;
+    uint32_t words[7] = {};
+    if (AdrenoPM4Type7(0x3c, 6, &words[0]) != AdrenoPM4Success) return -1;
+    const uint64_t at = gNb[4].iova + 0x40;
+    words[1] = 3 | 1u << 4;                                             // WRITE_EQ, poll memory
+    words[2] = uint32_t(at); words[3] = uint32_t(at >> 32); words[4] = 0x5a5a5a5a; words[5] = ~0u; words[6] = 16;
+    return native_adreno_submit_raw(words, 7) ? -1 : 0;
+}
+// Record n (0: the oldest kept) for kern.pipa_gpu_hang; nullptr after the last.
+extern "C" const uint32_t *pipa_gpu_hang_record(unsigned n) {
+    const uint32_t count = gHangCount, kept = count < kHangSlots ? count : uint32_t(kHangSlots);
+    return gHangRecords && n < kept ? gHangRecords + ((count - kept + n) % kHangSlots) * kHangWords : nullptr;
+}
+extern "C" int pipa_gpu_restart_report(char *buf, size_t n) {
+    const NativeAdrenoRecovery &g = gRecovery;
+    return snprintf(buf, n, "restarts %u failed %u detects %u | last: fence %u/%u reason %u after %u ms client %s ib %llx status %x step %u replayed %u us %u | power %u/%u step %u us %u",
+        gRestarts, gRestartFailures, gHangDetects, g.fence, g.newest, g.reason, g.stalled_ms, gHungClient[0] ? gHungClient : "-",
+        (unsigned long long)g.iova, unsigned(g.status), gRestart.step, g.replayed, gRestart.us, gCycle.runs, gCycle.failed,
+        gCycle.step, gCycle.us);
+}
+
+// The slices of the system cache that Linux activates at startup (SysCache.h; kern.pipa_llcc): bit 0 CPUs, 1 SMMU table walks, 2 write cache.
+namespace {
+volatile uint32_t *gLlcc;
+uint32_t llccRead(void *, uint32_t at) {const uint32_t v = gLlcc[at / 4]; __asm__ volatile("dsb sy" ::: "memory"); return v;}
+void llccWrite(void *, uint32_t at, uint32_t v) {__asm__ volatile("dsb sy" ::: "memory"); gLlcc[at / 4] = v; __asm__ volatile("dsb sy" ::: "memory");}
+void llccDelay(void *, uint32_t us) {IODelay(us);}
+const llcc_io kLlccIo = {nullptr, llccRead, llccWrite, llccDelay};
+bool llccMap() {
+    if (!gLlcc) gLlcc = reinterpret_cast<volatile uint32_t *>(uintptr_t(ml_io_map(LLCC_PHYS, LLCC_PHYS_SIZE)));
+    return gLlcc != nullptr;
+}
+}  // namespace
+// One caller at a time (PipaProf.c).
+extern "C" int pipa_llcc_set(unsigned mask) {return llccMap() ? llcc_set(&kLlccIo, mask) : -2;}
+extern "C" int pipa_llcc_report(char *buf, size_t n) {
+    if (!llccMap()) return snprintf(buf, n, "not mapped");
+    return snprintf(buf, n, "known %d cpu %x walk %x write %x (1 on, 2 off) attr1 %x", llcc_known(&kLlccIo), llcc_state(&kLlccIo, 0), llcc_state(&kLlccIo, 1),
+                    llcc_state(&kLlccIo, 2), llccRead(nullptr, LLCC_ATTR + 12));
+}
+
+// "name=low/high name=low/high ...", values in hexadecimal; an empty string clears. 0 done, else -1 (nothing changed).
+extern "C" int pipa_sleep_votes_set(const char *spec) {
+    if (!gDdrDrv) return -1;
+    SleepVote next[12];
+    unsigned count = 0;
+    while (*spec == ' ') ++spec;
+    while (*spec) {
+        char name[9] = {};
+        unsigned n = 0;
+        while (*spec && *spec != '=' && n < 8) name[n++] = *spec++;
+        if (*spec++ != '=' || count >= 12) return -1;
+        uint32_t value[2] = {0, 0};
+        for (int i = 0; i < 2; ++i) {
+            unsigned digits = 0;
+            for (;; ++spec, ++digits) {
+                const char ch = *spec;
+                if (ch >= '0' && ch <= '9') value[i] = value[i] * 16 + static_cast<uint32_t>(ch - '0');
+                else if (ch >= 'a' && ch <= 'f') value[i] = value[i] * 16 + static_cast<uint32_t>(ch - 'a' + 10);
+                else break;
+            }
+            if (!digits || digits > 8 || (!i && *spec++ != '/')) return -1;
+        }
+        gpb_cmd_db_entry entry;
+        if (gpb_cmd_db_find(gCmdDb, sizeof gCmdDb, name, &entry) || !entry.address) return -1;
+        next[count++] = {entry.address, value[0], value[1]};
+        while (*spec == ' ') ++spec;
+    }
+    gVoteCount = 0;
+    if (!gVotes) gVotes = static_cast<SleepVote *>(IOMalloc(12 * sizeof *gVotes));
+    if (!gVotes) return -1;
+    for (unsigned i = 0; i < count; ++i) gVotes[i] = next[i];
+    gVoteCount = count;
+    return 0;
+}
+// For a sleep, interrupts masked: the low values in order, or the high ones in reverse. Returns how many commands failed.
+extern "C" int pipa_sleep_votes(int low) {
+    if (!gDdrDrv) return -3;
+    int failed = 0;
+    for (unsigned k = 0; k < gVoteCount; ++k) {
+        const SleepVote &v = gVotes[low ? k : gVoteCount - 1 - k];
+        const uint32_t data = low ? v.low : v.high;
+        unsigned id = 0, polls = 0;
+        uint32_t status[1] = {};
+        if (rpmhSend(&v.address, &data, 1, &id, &polls, status)) ++failed;
+    }
+    return failed;
+}
+// The RPMh sleep and wake sets of the same votes (DRV 2: TCS 2 is the first sleep TCS, TCS 5 the first wake TCS). Nothing is
+// triggered here: the hardware sends the sleep set when the application processor's cluster powers down and the wake set when it
+// comes back. on = 0 takes both out again. Returns the number of commands written.
+// on = 2: the full table of every bus (BCM) vote and rail/clock level (ARC) the command database lists, sleep set = all lowered, wake
+// set = the reverse, over TCS 2-4 (sleep) and 5-7 (wake). Returns the commands in each set.
+extern "C" int pipa_sleep_sets(int on) {
+    if (!gDdrDrv) return -3;
+    volatile uint32_t *drv = gDdrDrv;
+    auto w = [&](uint32_t off, uint32_t v) {drv[off / 4] = v; __asm__ volatile("dsb sy" ::: "memory");};
+    if (on == 2 || on == 3) {
+        struct Full {const char *name; uint32_t sleep, wake;};
+        static const Full table[] = {
+            {"MC0", 0x40000000u, 0x6fffffffu}, {"SH0", 0x40000000u, 0x6fffffffu}, {"ACV", 0x40000000u, 0x60000008u},
+            {"SN0", 0x40000000u, 0x613c44f1u}, {"SN1", 0x40000000u, 0x6fffffffu}, {"SN2", 0x40000000u, 0x6fffffffu},
+            {"SN3", 0x40000000u, 0x6fffffffu}, {"SN4", 0x40000000u, 0x6fffffffu}, {"SN5", 0x40000000u, 0x6fffffffu},
+            {"SN9", 0x40000000u, 0x6fffffffu}, {"SN11", 0x40000000u, 0x600002f3u}, {"SH2", 0x40000000u, 0x6fffffffu},
+            {"MM0", 0x40000000u, 0x6fffffffu}, {"MM1", 0x40000000u, 0x6fffffffu}, {"CN0", 0x40000000u, 0x60003fffu},
+            {"CO0", 0x40000000u, 0x6fffffffu}, {"IP0", 0x40000000u, 0x6fffffffu}, {"CE0", 0x40000000u, 0x6fffffffu},
+            {"QUP0", 0x40000000u, 0x6fffffffu},
+            {"xo.lvl", 0, 128}, {"ebi.lvl", 16, 224}, {"lmx.lvl", 0, 128}, {"lcx.lvl", 0, 128},
+            {"mmcx.lvl", 0, 256}, {"mx.lvl", 16, 256}, {"cx.lvl", 0, 256},
+        };
+        constexpr unsigned total = sizeof table / sizeof table[0];
+        struct Slot {uint32_t address, sleep, wake;};
+        static Slot *slots;   // IOMalloc: the kernel's static data has no room
+        if (!slots) slots = static_cast<Slot *>(IOMalloc(total * sizeof(Slot)));
+        if (!slots) return -3;
+        unsigned count = 0;
+        for (unsigned i = 0; on == 2 && i < total; ++i) {
+            gpb_cmd_db_entry e;
+            if (gpb_cmd_db_find(gCmdDb, sizeof gCmdDb, table[i].name, &e) || !e.address) continue;
+            slots[count++] = {e.address, table[i].sleep, table[i].wake};
+        }
+        if (on == 2) gFullCount = count;
+        for (unsigned set = 0; set < 2; ++set) {
+            for (unsigned t = 0; t < 3; ++t) w(0xd00 + 672 * ((set ? 5 : 2) + t) + 0x1C, 0);
+            if (on == 3 || !gFullCount) continue;
+            for (unsigned k = 0; k < gFullCount; ++k) {
+                const Slot &v = slots[set ? gFullCount - 1 - k : k];
+                const uint32_t at = 0xd00 + 672 * ((set ? 5 : 2) + k / 16);
+                const unsigned c = k % 16;
+                w(at + 0x30 + 20 * c, 8u | (1u << 16));
+                w(at + 0x34 + 20 * c, v.address);
+                w(at + 0x38 + 20 * c, set ? v.wake : v.sleep);
+            }
+            for (unsigned t = 0; t * 16 < gFullCount; ++t) {
+                const unsigned n = gFullCount - t * 16 < 16 ? gFullCount - t * 16 : 16;
+                w(0xd00 + 672 * ((set ? 5 : 2) + t) + 0x1C, (1u << n) - 1);
+            }
+        }
+        return on == 2 ? static_cast<int>(gFullCount) : 0;
+    }
+    const unsigned count = gVoteCount < 16 ? gVoteCount : 16;
+    for (unsigned set = 0; set < 2; ++set) {
+        const uint32_t at = 0xd00 + 672 * (set ? 5 : 2);
+        w(at + 0x1C, 0);
+        if (!on || !count) continue;
+        for (unsigned c = 0; c < count; ++c) {
+            const SleepVote &v = gVotes[set ? count - 1 - c : c];
+            w(at + 0x30 + 20 * c, 8u | (1u << 16));      // MSGID: length 8, write, no response
+            w(at + 0x34 + 20 * c, v.address);
+            w(at + 0x38 + 20 * c, set ? v.high : v.low);
+        }
+        w(at + 0x1C, (1u << count) - 1);
+    }
+    return on ? int(count) : 0;
+}
+// The RSC's wake-up timer (Linux rpmh_rsc_write_next_wakeup: DRV base + 0x38 high word, bit 31 valid, and + 0x40 low word, in arch
+// counter ticks; ~0 means never, which is what Linux writes for a system suspend). on = 1 sets "never" and keeps what was there,
+// on = 0 puts it back. Returns the old high word (or the restored one).
+extern "C" int pipa_sleep_timer(int on) {
+    static uint32_t savedHi, savedLo;
+    if (!gDdrDrv) return -3;
+    volatile uint32_t *drv = gDdrDrv;
+    if (on) {
+        savedHi = drv[0x38 / 4]; savedLo = drv[0x40 / 4];
+        drv[0x40 / 4] = 0xffffffffu;
+        drv[0x38 / 4] = 0x80ffffffu;
+    } else {
+        drv[0x40 / 4] = savedLo;
+        drv[0x38 / 4] = savedHi;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    return static_cast<int>(savedHi & 0x7fffffffu);
+}
+// The PDC's wake-interrupt enables (qcom-pdc.c, version below 3.2: IRQ_ENABLE_BANK at 0x10, one bit per pin, pins 0 to 125). on = 1
+// keeps only pin 1 (the SPMI arbiter, the power key) and remembers the rest, on = 0 puts them back. Returns the pins that were cleared.
+extern "C" int pipa_sleep_pdc(int on) {
+    static volatile uint32_t *pdc;
+    static uint32_t saved[4];
+    if (!pdc) pdc = reinterpret_cast<volatile uint32_t *>(ml_io_map(0x0b220000, 0x2000));
+    if (!pdc) return -3;
+    int cleared = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        if (on) {
+            saved[i] = pdc[(0x10 + 4 * i) / 4];
+            const uint32_t keep = i == 0 ? 2u : 0u;
+            cleared += __builtin_popcount(saved[i] & ~keep);
+            pdc[(0x10 + 4 * i) / 4] = saved[i] & keep;
+        } else {
+            pdc[(0x10 + 4 * i) / 4] = saved[i];
+        }
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    return cleared;
+}
+// Read only: the command slots of the application processor's RSC (every TCS that holds something) and the addresses and level
+// lists of the resources a sleep might lower.
+extern "C" int pipa_rpmh_dump(char *out, unsigned size) {
+    if (!gDdrDrv) return snprintf(out, size, "no RSC mapping");
+    volatile uint32_t *drv = gDdrDrv;
+    auto r = [&](uint32_t off) {return drv[off / 4];};
+    const uint32_t config = r(0x0C);
+    const unsigned tcsCount = (config >> 12) & 0x3f, perTcs = (config >> 27) & 0x1f;
+    int n = snprintf(out, size, "config %08x tcs %u x %u wake-timer hi %08x lo %08x counter %llu\n", config, tcsCount, perTcs, r(0x38), r(0x40),
+                     (unsigned long long)mach_absolute_time());
+    auto room = [&]() {return n > 0 && static_cast<unsigned>(n) + 96 < size;};
+    {
+        volatile uint32_t *pdc = reinterpret_cast<volatile uint32_t *>(ml_io_map(0x0b220000, 0x2000));
+        if (pdc) n += snprintf(out + n, size - n, "pdc version %08x enable %08x %08x %08x %08x\n", pdc[0x1000 / 4], pdc[0x10 / 4], pdc[0x14 / 4], pdc[0x18 / 4], pdc[0x1c / 4]);
+    }
+    for (unsigned t = 0; t < tcsCount && t < 12; ++t)
+        for (unsigned c = 0; c < perTcs && c < 16 && room(); ++c) {
+            const uint32_t at = 0xd00 + 672 * t + 20 * c;
+            const uint32_t addr = r(at + 0x34), data = r(at + 0x38);
+            if (addr || data) n += snprintf(out + n, size - n, "tcs %u cmd %u en %u addr %05x data %08x\n", t, c, (r(0xd00 + 672 * t + 0x1C) >> c) & 1, addr, data);
+        }
+    static const char *const names[] = {"MM0", "MM1", "SN0", "SN1", "SN2", "SN3", "SN4", "SN5", "SN9", "SN11", "CN0", "CN1", "MC0", "SH0",
+        "SH2", "ACV", "CE0", "CO0", "IP0", "PN0", "QUP0", "cx.lvl", "mx.lvl", "mmcx.lvl", "xo.lvl", "lcx.lvl", "lmx.lvl", "ebi.lvl"};
+    for (unsigned i = 0; i < sizeof names / sizeof names[0] && room(); ++i) {
+        gpb_cmd_db_entry e;
+        if (gpb_cmd_db_find(gCmdDb, sizeof gCmdDb, names[i], &e)) continue;
+        n += snprintf(out + n, size - n, "res %s %05x aux", names[i], e.address);
+        for (unsigned k = 0; k + 1 < e.aux_bytes && k < 32 && room(); k += 2) n += snprintf(out + n, size - n, " %u", gpb_le16(e.aux + k));
+        n += snprintf(out + n, size - n, "\n");
+    }
+    return n;
+}
+
+// For a sleep (PipaPlatformSleep.cpp), interrupts masked: the DDR and interconnect votes at their lowest non-zero level (one unit
+// each, ACV off), or back at the top. 0 done; -3 this kernel never voted; else rpmhSendDdr's answer.
+extern "C" int pipa_sleep_ddr(int low) {
+    if (!gDdrDrv) return -3;
+    const uint32_t least = (1u << 30) | (1u << 29) | (1u << 14) | 1u;
+    const uint32_t datas[3] = {low ? least : kBcmTop, low ? least : kBcmTop, low ? (1u << 30) : kAcvOn};
+    unsigned id = 0, polls = 0;
+    uint32_t status[3] = {};
+    return rpmhSendDdr(datas, &id, &polls, status);
+}
+// Thread context, as the GPU is idle for a sleep: the GMU's GX vote at level 1 (305 MHz) without its DDR vote, or back to the boot
+// level. 0 done, else A650GmuPowerGx's status.
+extern "C" int pipa_sleep_gpu(int low) {
+    if (!native_gpu_gx.gx_on) return -3;
+    unsigned perf = 7;
+    PE_parse_boot_argn("pipa-gpu-perf", &perf, sizeof perf);
+    if (perf < 1 || perf > 7) perf = 7;
+    const unsigned ddrVote = A650GmuDdrVote;
+    if (low) A650GmuDdrVote = 0;
+    const A650GmuStatus status = A650GmuVoteGx(&gDevice, low ? 1 : perf);
+    A650GmuDdrVote = ddrVote;
+    return static_cast<int>(status);
+}
 
 extern "C" void native_gpu_probe(void) {
     unsigned mode = 0;

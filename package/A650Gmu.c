@@ -358,6 +358,17 @@ A650GmuStatus A650GmuPowerGx(A650GmuDevice *d, unsigned perf_index, A650GmuGxRes
     return status;
 }
 
+A650GmuStatus A650GmuVoteGx(A650GmuDevice *d, unsigned perf_index)
+{
+    if (!d || perf_index < 1 || perf_index > 7) return A650GmuArgument;
+    if (d->poisoned || d->hfi.poisoned) return A650GmuPoisoned;
+    if (!d->startup.completed) return A650GmuStateMismatch;
+    const uint32_t vote[3] = {1, perf_index, A650GmuDdrVote ? 1u : 0u};
+    uint32_t out[16], error = 0; size_t count = 0;
+    const AdrenoHfiStatus status = AdrenoHfiExchange(&d->hfi, 30, vote, 3, 1000, hfi_wait, out, 16, &count, &error);
+    return status == AdrenoHfiSuccess ? A650GmuSuccess : status == AdrenoHfiFirmwareError ? A650GmuProtocolError : A650GmuTimeout;
+}
+
 AdrenoHfiStartupStatus A650GmuBuildStartup(const uint8_t *gfx, size_t gfx_bytes, const uint8_t *mx, size_t mx_bytes,
     const uint8_t *cx, size_t cx_bytes, uint32_t mc0, uint32_t sh0, uint32_t acv, uint32_t cn0, AdrenoHfiStartupConfig *out)
 {
