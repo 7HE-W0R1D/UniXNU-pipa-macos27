@@ -19,6 +19,7 @@
 
 enum {
   SysMknodat = 33, SysMkdirat = 34, SysSymlinkat = 36, SysMount = 40, SysOpenat = 56, SysClose = 57, SysGetdents64 = 61,
+  SysPipe2 = 59, SysPpoll = 73, SysKill = 129, SysClone = 220, SysWait4 = 260,
   SysRead = 63, SysWrite = 64, SysPwrite64 = 68, SysSync = 81, SysExit = 93, SysNanosleep = 101, SysSyslog = 116, SysReboot = 142,
 };
 enum { AtFdcwd = -100, ORdonly = 0, OWronly = 1, ORdwr = 2, SyslogReadAll = 3 };
@@ -265,6 +266,69 @@ static long copy_dmesg(void)
   return record("dmesg", big, n);
 }
 
+// One file of the security firmware's log (the stock kernel's drivers/firmware/qcom/tz_log.c, /proc/tzdbg/NAME) into big. A read of a
+// log file waits for new lines once everything was read, so a child reads it into a pipe; the parent takes what comes until nothing
+// has come for TZ_IDLE_MS, the child ends, or the cap, then kills the child.
+#define TZDBG       "/proc/tzdbg"
+#define TZ_IDLE_MS  1500
+#define TZ_CAP      (512 * 1024)
+static long read_bounded(const char *path)
+{
+  static char piece[65536];
+  int fds[2];
+  long r = sys(SysPipe2, (long)fds, 0, 0, 0, 0);
+  if (r < 0) return r;
+  long child = sys(SysClone, 17 /* SIGCHLD */, 0, 0, 0, 0);
+  if (child < 0) { sys(SysClose, fds[0], 0, 0, 0, 0); sys(SysClose, fds[1], 0, 0, 0, 0); return child; }
+  if (child == 0) {
+    long fd = sys(SysOpenat, AtFdcwd, (long)path, ORdonly, 0, 0);
+    for (long n; fd >= 0 && (n = sys(SysRead, fd, (long)piece, sizeof(piece), 0, 0)) > 0;)
+      for (long at = 0; at < n;) {
+        long w = sys(SysWrite, fds[1], (long)(piece + at), n - at, 0, 0);
+        if (w <= 0) sys(SysExit, 1, 0, 0, 0, 0);
+        at += w;
+      }
+    for (;;) sys(SysExit, 0, 0, 0, 0, 0);
+  }
+  sys(SysClose, fds[1], 0, 0, 0, 0);
+  long got = 0;
+  while (got < TZ_CAP) {
+    struct { int fd; short events, revents; } pfd = {fds[0], 1 /* POLLIN */, 0};
+    long ts[2] = {TZ_IDLE_MS / 1000, (TZ_IDLE_MS % 1000) * 1000000L};
+    if (sys(SysPpoll, (long)&pfd, 1, (long)ts, 0, 8) <= 0) break;
+    long n = sys(SysRead, fds[0], (long)(big + got), TZ_CAP - got, 0, 0);
+    if (n <= 0) break;
+    got += n;
+  }
+  sys(SysKill, child, 9, 0, 0, 0);
+  sys(SysClose, fds[0], 0, 0, 0, 0);
+  sys(SysWait4, child, 0, 1 /* WNOHANG: a child the driver holds is left behind */, 0, 0);
+  return got;
+}
+
+// Every file of /proc/tzdbg (reset: why each core was last reset; hyp_general: the hypervisor's fault counter; the logs).
+static long copy_tzdbg(void)
+{
+  static char ents[4096];
+  long fd = sys(SysOpenat, AtFdcwd, (long)TZDBG, ORdonly, 0, 0);
+  if (fd < 0) return fd;
+  long n = sys(SysGetdents64, fd, (long)ents, sizeof(ents), 0, 0);
+  sys(SysClose, fd, 0, 0, 0, 0);
+  if (n < 0) return n;
+  long count = 0;
+  for (long at = 0; at < n;) {
+    const char *entry = ents + at + 19;
+    at += *(unsigned short *)(ents + at + 16);
+    if (entry[0] == '.' || slen(entry) > 32) continue;
+    char path[64], name[64];
+    join(path, TZDBG "/", entry);
+    join(name, "tzdbg/", entry);
+    step(name, record(name, big, read_bounded(path)));
+    ++count;
+  }
+  return count;
+}
+
 static long gadget(void)
 {
   static const char *const dirs[] = {GADGET, GADGET "/strings/0x409", GADGET "/configs/c.1",
@@ -374,6 +438,7 @@ __attribute__((noreturn)) void start(void)
   long cmdline = read_all("/proc/cmdline", big, BIG);
   step("cmdline", record("cmdline", big, cmdline));
   step("dmesg", copy_dmesg());
+  step("tzdbg.files", copy_tzdbg());
   step("gadget", gadget());
 
   char file[128];

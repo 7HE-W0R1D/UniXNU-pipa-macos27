@@ -24,6 +24,8 @@ typedef unsigned long u64;
 typedef unsigned int u32;
 typedef unsigned char u8;
 
+#include "PipaCrumbs.h"
+
 #define ZONE_BASE  0xB0000000UL
 #define ZONE_SIZE  0x200000UL
 #define ZONE_SIG   0x43474244U                 // "DBGC"
@@ -86,10 +88,34 @@ extern int kernel_thread_start(void (*continuation)(void *, int), void *paramete
 extern void thread_deallocate(void *thread);
 extern void IOSleep(unsigned milliseconds);
 extern int snprintf(char *, unsigned long, const char *, ...);
+extern int printf(const char *, ...);
 extern int strncmp(const char *, const char *, unsigned long);
 extern unsigned long strlcpy(char *, const char *, unsigned long);
 struct msgbuf {int msg_magic, msg_size, msg_bufx, msg_bufr; char *msg_bufc;};
 extern struct msgbuf *msgbufp;
+extern unsigned long vm_kernel_slide;
+
+// The stock pmsg zone (the 2 MiB after the console zone). The firmware and images without this code reserve it and never write it, so
+// it also survives a restart that goes straight into the installed macOS, which starts the console zone over (2026-12-25 13:25: that
+// lost the log). It holds a second copy of the log and the crumbs of PipaCrumbs.h; at start, what the previous boot of such an image
+// left is moved to the upper half and kept until the next one (kern.pipa_last_log, PipaProf.c). Its head makes the stock kernel's
+// ramoops hand it all out as pmsg-ramoops-0. The first 4 KiB stay free: the log reader writes its marker there.
+#define KEEP_BASE    0xB0200000UL
+#define KEEP_SIZE    0x200000UL
+#define KEEP_LIVE    0x1000UL
+#define KEEP_BYTES   0xF0000UL                  // one boot's part: head, crumbs, log
+#define KEEP_LAST    0x100000UL
+#define KEEP_MAGIC   0x314D525341504950UL       // "PIPASRM1"
+#define KEEP_CRUMBS  0x1000UL                   // in a part
+#define KEEP_LOG     0x11000UL
+#define KEEP_LOG_LEN (KEEP_BYTES - KEEP_LOG)
+#define CRUMB_CPUS   8U
+#define CRUMB_SLOTS  32U
+struct keep_head {
+  u64 magic, frequency, started, heartbeat, passes, logged, slide, boots;   // times: cntvct ticks; logged: bytes ever, a ring
+  u64 bases[8];
+};
+struct crumb {u64 start; u32 ticks, what, reg, value; u64 caller;};         // ticks: 0 not finished, else its length + 1
 
 void boot_progress_init(void);
 void boot_progress_start(void);
@@ -114,6 +140,7 @@ static char last_byte = '\n';                   // the zone's last byte written,
 static u32 user_faults;
 static volatile u32 *ps_hold, *imem;            // the restart's registers, mapped by boot_progress_start
 static u32 restart_after, panic_restart_after = 10, restart_crashes;
+volatile u32 pipa_restart_request;   // kern.pipa_restart_after (PipaProf.c): seconds from now, moves the timer or starts one
 static u32 ramoops_quiet;                       // opt-in (default 0): ramoops-quiet=1 or pipa-perf=1
 static volatile u32 ui_crashes;                 // SpringBoard and backboardd exits by a crash signal
 // Written by the panic screen (patch-xnu-entry-probe.py resolves the symbol), 256 bytes, the first panic's message.
@@ -133,7 +160,112 @@ static void give(u64 daif) {
 }
 
 // Bytes into the ring, the oldest going once it is full: RamoopsLogLib's AppendByte, a run at a time.
+static volatile u8 *keep;                       // the live part's mapping
+static volatile u8 *keep_last;                  // the previous boot's, 0: none
+static u64 keep_logged;
+extern void pipa_display_start(void) __attribute__((weak_import));   // PipaProf.c: frames straight to the panel, once, 25 s after this thread starts
+static int display_started;
+static const char *volatile pon_reasons;        // logged every 100 s: the ring forgets the start
+volatile u32 pipa_crumbs_off;                   // kern.pipa_crumbs (PipaProf.c)
+volatile u64 pipa_crumbs_made;
+static struct {u32 next, open, what, reg;} crumb_state[CRUMB_CPUS][PIPA_CRUMB_AREAS];
+
+// Every access the drivers mark goes through here: the entry is in memory (dsb) before the access starts. The same register again
+// (polling) reuses the core's newest entry of the area and counts in the low half of `what`. A thread that moves to another core in
+// between ends the entry it began.
+unsigned pipa_crumb_begin(unsigned area, unsigned window, unsigned reg, unsigned value) {
+  volatile u8 *const base = keep;
+  if (!base || pipa_crumbs_off || area >= PIPA_CRUMB_AREAS) return 0;
+  u64 mpidr;
+  __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+  const u32 cpu = (u32)((mpidr & 0xff00) ? mpidr >> 8 : mpidr) & (CRUMB_CPUS - 1), key = window << 16;
+  __typeof__(&crumb_state[0][0]) s = &crumb_state[cpu][area];
+  const u32 open = __atomic_fetch_add(&s->open, 1, __ATOMIC_RELAXED);
+  u32 at, count = 1;
+  if (!open && s->next && (s->what & 0xffff0000U) == key && s->reg == reg) {
+    at = (s->next - 1) % CRUMB_SLOTS;
+    count = (s->what & 0xffff) == 0xffff ? 0xffff : (s->what & 0xffff) + 1;
+  } else {
+    at = __atomic_fetch_add(&s->next, 1, __ATOMIC_RELAXED) % CRUMB_SLOTS;
+  }
+  s->what = key | count;
+  s->reg = reg;
+  volatile struct crumb *c = (volatile struct crumb *)(base + KEEP_CRUMBS) + (cpu * PIPA_CRUMB_AREAS + area) * CRUMB_SLOTS + at;
+  u64 now;
+  __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
+  c->ticks = 0;
+  c->start = now;
+  c->what = key | count;
+  c->reg = reg;
+  c->value = value;
+  c->caller = (u64)__builtin_return_address(0);
+  __asm__ volatile("dsb st" ::: "memory");
+  pipa_crumbs_made = pipa_crumbs_made + 1;
+  return 0x80000000U | cpu << 16 | area << 8 | at;
+}
+void pipa_crumb_end(unsigned token, unsigned value) {
+  if (!(token & 0x80000000U) || !keep) return;
+  const u32 cpu = (token >> 16) & (CRUMB_CPUS - 1), area = (token >> 8) & 7, at = token & (CRUMB_SLOTS - 1);
+  volatile struct crumb *c = (volatile struct crumb *)(keep + KEEP_CRUMBS) + (cpu * PIPA_CRUMB_AREAS + area) * CRUMB_SLOTS + at;
+  u64 now;
+  __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(now) :: "memory");
+  c->value = value;
+  c->ticks = (u32)(now - c->start) + 1;
+  __atomic_fetch_sub(&crumb_state[cpu][area].open, 1, __ATOMIC_RELAXED);
+}
+void pipa_crumb_base(unsigned area, unsigned long base) {
+  if (keep && area < 8) ((volatile struct keep_head *)keep)->bases[area] = base;
+}
+
+static void keep_copy(volatile u8 *to, volatile const u8 *from, u64 bytes) {
+  for (u64 i = 0; i < bytes; i += 8) *(volatile u64 *)(to + i) = *(volatile const u64 *)(from + i);
+}
+// Before anything is written: the previous boot's part goes up, then this boot's starts empty.
+static void keep_start(void) {
+  volatile u8 *page = (volatile u8 *)ml_io_map(KEEP_BASE, KEEP_SIZE);
+  if (!page) return;
+  volatile u8 *live = page + KEEP_LIVE;
+  volatile struct keep_head *head = (volatile struct keep_head *)live, *last = (volatile struct keep_head *)(page + KEEP_LAST);
+  u64 boots = 1;
+  if (head->magic == KEEP_MAGIC) {
+    boots = head->boots + 1;
+    last->magic = 0;
+    keep_copy(page + KEEP_LAST + 8, live + 8, KEEP_BYTES - 8);
+    last->magic = KEEP_MAGIC;
+    head->magic = 0;
+  }
+  if (last->magic == KEEP_MAGIC) keep_last = page + KEEP_LAST;
+  for (u64 i = 8; i < KEEP_BYTES; i += 8) *(volatile u64 *)(live + i) = 0;
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(head->frequency));
+  __asm__ volatile("mrs %0, cntvct_el0" : "=r"(head->started));
+  head->slide = vm_kernel_slide;
+  head->boots = boots;
+  volatile u32 *zone_head = (volatile u32 *)page;
+  zone_head[0] = ZONE_SIG;
+  zone_head[1] = 0;
+  zone_head[2] = (u32)(KEEP_SIZE - ZONE_HEAD);
+  __asm__ volatile("dsb sy" ::: "memory");
+  head->magic = KEEP_MAGIC;
+  __asm__ volatile("dsb sy" ::: "memory");
+  keep = live;
+}
+static void keep_put(const char *text, unsigned n) {
+  if (!keep) return;
+  for (unsigned i = 0; i < n; ++i) keep[KEEP_LOG + (keep_logged + i) % KEEP_LOG_LEN] = (u8)text[i];
+  keep_logged += n;
+  ((volatile struct keep_head *)keep)->logged = keep_logged;
+}
+// For kern.pipa_last_log (which = 1) and kern.pipa_this_log (0): the part's size with to = 0, else a copy of it; 0: there is none.
+u64 pipa_keep_read(int which, void *to);
+u64 pipa_keep_read(int which, void *to) {
+  volatile u8 *from = which ? keep_last : keep;
+  if (!from) return 0;
+  if (to) keep_copy((volatile u8 *)to, from, KEEP_BYTES);
+  return KEEP_BYTES;
+}
+
 static void zone_put(const char *text, unsigned n) {
+  keep_put(text, n);
   volatile u32 *head = (volatile u32 *)zone;
   u32 start = head[1], size = head[2];
   if (head[0] != ZONE_SIG || start >= ZONE_DATA || size > ZONE_DATA) {head[0] = ZONE_SIG; start = 0; size = 0;}
@@ -248,6 +380,72 @@ static void cpufreq(int request) {
   line("cpufreq: ", text);
 }
 
+// The shared L3 cache's own EPSS domain (pipa.dts qcom,devfreq-l3: enable 0x18590000, table 0x18590100, level 0x18590320; the same
+// registers in Linux's osm-l3.c epss_l3_perf_state, which votes it with the CPU frequency). Nothing else in this kernel touches it, so
+// without a request it stays where the boot chain left it. Read only by default; pipa-l3=1 asks for the top row (test-only: more
+// power). The table ends at the first repeated frequency, as for the CPU domains.
+#define L3_PHYS 0x18590000UL
+static void l3_status(int request) {
+  static volatile u32 *r;
+  char text[160];
+  if (!r) r = (volatile u32 *)ml_io_map(L3_PHYS, 0x1000);
+  if (!r) {line("l3: ", "unmapped"); return;}
+  const u32 enable = r[0];
+  u32 rows = 0, top = 0, top_mhz = 0, previous = 0;
+  for (; rows < CPUFREQ_ROWS; ++rows) {
+    u32 mhz = cpufreq_mhz(r[(CPUFREQ_LUT + 4 * rows) / 4]);
+    if (rows && mhz == previous) break;
+    if (mhz > top_mhz) {top_mhz = mhz; top = rows;}
+    previous = mhz;
+  }
+  const u32 before = r[CPUFREQ_PERF / 4];
+  const int write = request && (enable & 1) && rows > 1;
+  if (write) {r[CPUFREQ_PERF / 4] = top; __asm__ volatile("dsb sy" ::: "memory");}
+  const u32 perf = r[CPUFREQ_PERF / 4];
+  snprintf(text, sizeof text, "enable %x level %u (%u MHz) of %u rows, top %u (%u MHz), before %u%s", enable, perf,
+           perf < rows ? cpufreq_mhz(r[(CPUFREQ_LUT + 4 * perf) / 4]) : 0, rows, top, top_mhz, before,
+           write ? " requested" : request ? " request refused" : "");
+  line("l3: ", text);
+}
+
+// For a sleep (PipaPlatformSleep.cpp): the CPU clock domains and the L3 at their lowest row, and back. The mapping is made by
+// pipa_sleep_clocks_map in thread context; pipa_sleep_clocks itself only reads and writes registers, as it runs interrupts masked.
+static volatile u32 *sleepClock[CPUFREQ_DOMAINS + 1];   // the three CPU domains, then the L3's
+static u32 sleepClockSaved[CPUFREQ_DOMAINS + 1];
+static unsigned sleepClockLowered;
+void pipa_sleep_clocks_map(void) {
+  static const u64 phys[CPUFREQ_DOMAINS + 1] = {0x18591000UL, 0x18592000UL, 0x18593000UL, L3_PHYS};
+  for (unsigned d = 0; d <= CPUFREQ_DOMAINS; ++d)
+    if (!sleepClock[d]) sleepClock[d] = (volatile u32 *)ml_io_map(phys[d], 0x1000);
+}
+// 0, or a bit per domain that could not be lowered.
+int pipa_sleep_clocks(int cpu_low, int l3_low) {
+  int failed = 0;
+  for (unsigned d = 0; d <= CPUFREQ_DOMAINS; ++d) {
+    volatile u32 *r = sleepClock[d];
+    const int low = d < CPUFREQ_DOMAINS ? cpu_low : l3_low;
+    if (low) {
+      if (!r) {failed |= 1 << d; continue;}
+      u32 rows = 0, bottom = 0, bottom_mhz = 0, previous = 0;
+      for (; rows < CPUFREQ_ROWS; ++rows) {
+        u32 mhz = cpufreq_mhz(r[(CPUFREQ_LUT + 4 * rows) / 4]);
+        if (rows && mhz == previous) break;
+        if (!rows || mhz < bottom_mhz) {bottom_mhz = mhz; bottom = rows;}
+        previous = mhz;
+      }
+      if (rows < 2) {failed |= 1 << d; continue;}
+      sleepClockSaved[d] = r[CPUFREQ_PERF / 4];
+      r[CPUFREQ_PERF / 4] = bottom;
+      sleepClockLowered |= 1U << d;
+    } else if (r && (sleepClockLowered & (1U << d))) {
+      r[CPUFREQ_PERF / 4] = sleepClockSaved[d];
+      sleepClockLowered &= ~(1U << d);
+    }
+  }
+  __asm__ volatile("dsb sy" ::: "memory");
+  return failed;
+}
+
 // One byte of a PMIC peripheral through the SPMI arbiter (RamoopsLogLib's SpmiRead8/SpmiWrite8). 0 = done.
 static volatile u32 *ponObserver, *ponChannel;   // the PON's observer and channel windows, resolved by prepare_warm_fastboot
 static int spmi_wait(volatile u32 *channel) {
@@ -316,6 +514,15 @@ static u32 prepare_warm_fastboot(void) {
   return 0;
 }
 
+// A chosen restart (Restart in macOS, ArmDTPlatform::haltRestart) is not a crash: clear the bootloader reason written at boot
+// so the bootloader starts macOS instead of staying in fastboot (2026-12-14: Restart always ended in fastboot). Panics, the
+// PON watchdog and the volume-key restart keep the reason. Called with interrupts off on the halting CPU, before PSCI reset.
+void unixnu_platform_restart_prepare(unsigned int type);
+void unixnu_platform_restart_prepare(unsigned int type) {
+  if (type != 1 /* kPERestartCPU */ || !ponObserver || !ponChannel) return;
+  (void)spmi_update8(ponObserver, ponChannel, PON_SOFT_RB_SPARE, 0xFE, 0);
+}
+
 // ---- The PON's own watchdog: the last resort when the kernel stops running.
 // A wedged interconnect or a dead CPU leaves nothing inside the kernel able to restart the tablet, but the PMIC keeps its own
 // timer over SPMI (a separate two-wire bus) and pulls PS_HOLD itself. 60 s without a pet is the bite; a thread pets it every
@@ -356,6 +563,22 @@ static u32 wd_arm(void) {
 // The pet is write-only in practice (it reads back as a self-clearing bit), so the SPMI transaction's own status is the health
 // signal here; the S2 enable bit is re-read every 30 s below.
 static int wd_feed(void) {return spmi_write8(ponChannel, PON_WD_PET, PON_WD_PET_BIT);}
+// PipaPlatformSleep.cpp's tick: the feeding thread's core is off while the system sleeps, so the board pets from the sleeping boot core.
+int pipa_wd_sleep_feed(void) {return wd_feed();}
+// ArmCpu's deep wait (PSCI CPU_SUSPEND power-down) cannot carry the tick above: the watchdog is switched off for that sleep and armed again,
+// with a pet, at the wake. suspend returns 0 when nothing of ours is armed or the arming was taken back.
+static volatile int wd_ours, wd_suspended;
+int pipa_wd_sleep_suspend(void) {
+  if (!wd_ours) return 0;
+  if (wd_write_checked(PON_WD_S2_CTL2, PON_WD_S2_EN, 0)) return 1;
+  wd_suspended = 1;
+  return 0;
+}
+void pipa_wd_sleep_resume(void) {
+  if (!wd_suspended) return;
+  wd_suspended = 0;
+  if (!wd_arm()) (void)wd_feed();
+}
 // On a failed arm, put back what was there: the bootloader may have left a watchdog armed, and taking it away without arming
 // ours would leave the tablet with none.
 static void wd_restore(u8 s1, u8 s2, u8 type, u8 cntl) {
@@ -406,6 +629,7 @@ static void watchdog_thread(void *argument, int result) {
     line("wd: ", "not armed (the pet does not go through; disarmed)");
     return;
   }
+  wd_ours = 1;
   snprintf(text, sizeof text, "armed %u s, feeding every %u s%s", WD_BITE_SECONDS, WD_FEED_MS / 1000,
            mode == 2 ? ", test mode" : "");
   line("wd: ", text);
@@ -489,6 +713,10 @@ __attribute__((noreturn)) static void restart_into_fastboot(void) {
 // The display's counters (LegacyDisplayProbe.cpp, CONFIG_XNU_NATIVE_LEGACY_DISPLAY; weak, absent without it): the probe's
 // stage, the frame buffer it took, swaps the clients submitted, CPU copies, retired frames and user client calls.
 extern volatile u32 native_legacy_stage __attribute__((weak_import));
+extern char pipa_audio_row[128] __attribute__((weak_import));
+extern char pipa_audio_tune_row[192] __attribute__((weak_import));
+extern char pipa_backlight_row[128] __attribute__((weak_import));
+extern char pipa_wifi_bhi_row[6][240] __attribute__((weak_import));
 extern volatile u32 native_legacy_gop_width __attribute__((weak_import));
 extern volatile u32 native_legacy_gop_height __attribute__((weak_import));
 extern volatile u32 native_legacy_swap_validation_calls __attribute__((weak_import));
@@ -522,6 +750,34 @@ static void cpu_status(void) {
            armcpu_smp_step[0], armcpu_smp_step[1], armcpu_smp_step[2], armcpu_smp_step[3], armcpu_smp_step[4], armcpu_smp_step[5],
            armcpu_smp_step[6], armcpu_smp_step[7], armcpu_ipi_sent, armcpu_ipi_interrupts, armcpu_spi_ipi_base);
   line("cpus: ", text);
+}
+// How busy each core was since the previous row, in percent: total and, after the slash, its kernel part. CPUs 0-3 are the small cores
+// (cluster E), 4-7 the big ones (P). XNU's processor_info(PROCESSOR_CPU_LOAD_INFO), which only reads the scheduler's counters, in
+// 10 ms ticks; a thread that has not switched since its last update is counted late. "-" = no ticks passed.
+extern void *processor_array[];
+extern int processor_info(void *processor, int flavor, void **host, int *info, unsigned *count);
+static void cpu_load_status(void) {
+  static u32 last[8][3];
+  static int primed;
+  char text[200];
+  unsigned at = 0;
+  for (unsigned c = 0; c < 8; ++c) {
+    int ticks_now[4] = {0};   // user, system, idle, nice
+    unsigned count = 4;
+    void *host = 0;
+    if (!processor_array[c] || processor_info(processor_array[c], 2, &host, ticks_now, &count) != 0) {
+      at += (unsigned)snprintf(text + at, sizeof text - at, "%s?", c == 4 ? " | " : c ? " " : "");
+      continue;
+    }
+    u32 d[3];
+    for (unsigned i = 0; i < 3; ++i) {d[i] = (u32)ticks_now[i] - last[c][i]; last[c][i] = (u32)ticks_now[i];}
+    const u64 all = (u64)d[0] + d[1] + d[2];
+    const char *gap = c == 4 ? " | " : c ? " " : "";
+    if (!all) at += (unsigned)snprintf(text + at, sizeof text - at, "%s-", gap);
+    else at += (unsigned)snprintf(text + at, sizeof text - at, "%s%u/%u", gap, (u32)(((u64)d[0] + d[1]) * 100 / all), (u32)((u64)d[1] * 100 / all));
+  }
+  if (primed) line("cpu load: ", text);   // the first call covers the whole boot so far
+  primed = 1;
 }
 static void cpu_panic_status(void) {
   cpu_status();
@@ -593,6 +849,8 @@ static void buttons_status(void) {
 // The battery (NativeBattery.cpp, pipa-battery=<0|1|2>): its row after every change of the reading (at most one per pass),
 // and the state at which the driver stopped when it could not publish (the object itself is an IOPMPowerSource in the registry).
 extern char native_battery_row[120] __attribute__((weak_import));
+extern char native_charger_row[176] __attribute__((weak_import));
+extern volatile unsigned native_battery_low_mv __attribute__((weak_import));
 extern volatile unsigned native_battery_changes __attribute__((weak_import));
 extern volatile int native_battery_error __attribute__((weak_import));
 extern volatile unsigned native_battery_published __attribute__((weak_import));
@@ -610,6 +868,7 @@ static void battery_status(void) {
   if (changes == logged) return;
   logged = changes;
   touch_row("battery: ", native_battery_row, sizeof native_battery_row);
+  if (&native_charger_row && native_charger_row[0]) touch_row("charger: ", native_charger_row, sizeof native_charger_row);
 }
 // USB Host (PipaUsbHost.cpp, pipa-usb=<0..5>) and Thermal/EPSS governor (PipaThermal.cpp, pipa-thermal=<0..2>).
 extern char native_usb_row[160] __attribute__((weak_import));
@@ -662,7 +921,11 @@ extern char native_venus_rows[4][120] __attribute__((weak_import));
 extern char native_display_row[160] __attribute__((weak_import));
 extern char native_dp_row[160] __attribute__((weak_import));
 extern char native_swpac_patcher_row[160] __attribute__((weak_import));
+extern char native_swpac_flt_row[224] __attribute__((weak_import));
+extern char native_swpac_decl_row[192] __attribute__((weak_import));
+extern char native_swpac_exe_row[160] __attribute__((weak_import));
 extern char pipa_swpac_row[160] __attribute__((weak_import));
+extern void pipa_swpac_refresh_row(void) __attribute__((weak_import));
 extern char pipa_camera_row[160] __attribute__((weak_import));
 extern char native_hakios_metal_row[160] __attribute__((weak_import));
 static void log_row_on_change(const char *prefix, const char *src, char *last, unsigned cap) {
@@ -683,7 +946,7 @@ static void log_row_on_change(const char *prefix, const char *src, char *last, u
 static void batch2_bt_audio_status(void) {
   static char last_wcd[128], last_sens[128], last_sleep[128];
   static char last_usbc[160], last_fc[160], last_kbd[4][120], last_pen[4][120], last_venus[4][120];
-  static char last_display[160], last_dp[160], last_swpac_rw[160], last_swpac[160], last_camera[160], last_hakios_metal[160];
+  static char last_display[160], last_dp[160], last_swpac_rw[160], last_swpac_flt[224], last_swpac[160], last_camera[160], last_hakios_metal[160];
   if (&pipa_wcd9380_row) log_row_on_change("wcd9380: ", pipa_wcd9380_row, last_wcd, sizeof last_wcd);
   if (&pipa_sensors_row) log_row_on_change("sensors: ", pipa_sensors_row, last_sens, sizeof last_sens);
   if (&pipa_sleep_row) log_row_on_change("sleep: ", pipa_sleep_row, last_sleep, sizeof last_sleep);
@@ -701,7 +964,54 @@ static void batch2_bt_audio_status(void) {
   if (&native_display_row) log_row_on_change("display: ", native_display_row, last_display, sizeof last_display);
   if (&native_dp_row) log_row_on_change("dp: ", native_dp_row, last_dp, sizeof last_dp);
   if (&native_swpac_patcher_row) log_row_on_change("swpac-rw: ", native_swpac_patcher_row, last_swpac_rw, sizeof last_swpac_rw);
-  if (&pipa_swpac_row) log_row_on_change("", pipa_swpac_row, last_swpac, sizeof last_swpac);
+  if (&native_swpac_flt_row && native_swpac_flt_row[0]) {
+    // Also to the kernel log (dmesg), so the refusing process can be inspected while it still runs.
+    static char printed_flt[224];
+    int same = 1;
+    for (unsigned i = 0; i < sizeof printed_flt; ++i) {
+      if (printed_flt[i] != native_swpac_flt_row[i]) {same = 0; break;}
+      if (!printed_flt[i]) break;
+    }
+    if (!same) {
+      for (unsigned i = 0; i < sizeof printed_flt; ++i) {printed_flt[i] = native_swpac_flt_row[i]; if (!printed_flt[i]) break;}
+      printed_flt[sizeof printed_flt - 1] = 0;
+      printf("pipa swpac-flt: %s\n", printed_flt);
+    }
+    log_row_on_change("swpac-flt: ", native_swpac_flt_row, last_swpac_flt, sizeof last_swpac_flt);
+  }
+  if (&native_swpac_decl_row && native_swpac_decl_row[0]) {
+    static char printed_decl[192], last_decl[192];
+    int same = 1;
+    for (unsigned i = 0; i < sizeof printed_decl; ++i) {
+      if (printed_decl[i] != native_swpac_decl_row[i]) {same = 0; break;}
+      if (!printed_decl[i]) break;
+    }
+    if (!same) {
+      for (unsigned i = 0; i < sizeof printed_decl; ++i) {printed_decl[i] = native_swpac_decl_row[i]; if (!printed_decl[i]) break;}
+      printed_decl[sizeof printed_decl - 1] = 0;
+      printf("pipa swpac-decl: %s\n", printed_decl);
+    }
+    log_row_on_change("swpac-decl: ", native_swpac_decl_row, last_decl, sizeof last_decl);
+  }
+  if (&native_swpac_exe_row && native_swpac_exe_row[0]) {
+    static char printed_exe[160], last_exe[160];
+    int same = 1;
+    for (unsigned i = 0; i < sizeof printed_exe; ++i) {
+      if (printed_exe[i] != native_swpac_exe_row[i]) {same = 0; break;}
+      if (!printed_exe[i]) break;
+    }
+    if (!same) {
+      for (unsigned i = 0; i < sizeof printed_exe; ++i) {printed_exe[i] = native_swpac_exe_row[i]; if (!printed_exe[i]) break;}
+      printed_exe[sizeof printed_exe - 1] = 0;
+      printf("pipa swpac-exe: %s\n", printed_exe);
+    }
+    log_row_on_change("swpac-exe: ", native_swpac_exe_row, last_exe, sizeof last_exe);
+  }
+  if (&pipa_swpac_row) {
+    // Sample counters here instead of formatting in the exception handler.
+    if (&pipa_swpac_refresh_row) pipa_swpac_refresh_row();
+    log_row_on_change("", pipa_swpac_row, last_swpac, sizeof last_swpac);
+  }
   if (&pipa_camera_row) log_row_on_change("camera: ", pipa_camera_row, last_camera, sizeof last_camera);
   if (&native_hakios_metal_row) log_row_on_change("hakios-metal: ", native_hakios_metal_row, last_hakios_metal, sizeof last_hakios_metal);
 }
@@ -1118,11 +1428,12 @@ static void process_worker(void *argument, int result) {
 
 // What the frame buffer holds, through the display driver's own kernel mapping of it (the one its CPU copies write; a second
 // mapping of the 20 MiB panic'd: kmem_alloc failed with 3): a 32 x 48 grid of pixels spread over the panel, how many are not
-// black and a sum of them, written when it changes (every 10 s and before a restart). With the GPU hand-off the plugin's copies
+// black and a sum of them. The log also keeps full-panel samples at the crop interval and before restart.
+// With the GPU hand-off the plugin's copies
 // verified against the surfaces while the panel stayed black (2026-10-24): this tells black frames from frames the panel does not show.
 extern volatile u64 native_legacy_gop_physical __attribute__((weak_import)), native_legacy_gop_bytes __attribute__((weak_import)),
     native_legacy_gop_virtual __attribute__((weak_import));
-static void framebuffer_status(void) {
+static void framebuffer_status(int force) {
   if (!&native_legacy_gop_physical || !&native_legacy_gop_bytes || !&native_legacy_gop_virtual || !&native_legacy_gop_width ||
       !&native_legacy_gop_height) return;
   const u64 phys = native_legacy_gop_physical, bytes = native_legacy_gop_bytes;
@@ -1146,7 +1457,7 @@ static void framebuffer_status(void) {
   }
   snprintf(text, sizeof text, "%u of 1536 samples not black, sum %08x, first lit %08x (fb %lx, %ux%u)", lit, sum, first, phys,
            width, height);
-  if (!strncmp(last, text, sizeof last)) return;
+  if (!force && !strncmp(last, text, sizeof last)) return;
   strlcpy(last, text, sizeof last);
   line("framebuffer: ", text);
   // The same frame as a 45 x 36 picture of its luma (one character per 40 x 80 pixels, " .:-=+*#%@" from dark to light), to tell
@@ -1189,6 +1500,33 @@ static void framebuffer_picture(volatile const u32 *fb, u32 width, u32 height, u
     }
     row[64] = 0;
     line("fbcrop: ", row);
+  }
+}
+
+// A single downsampled panel capture at the timed return. Opt in for
+// unattended UI verification when the corners and 45 x 36 grid omit text.
+static void framebuffer_accessibility_capture(void) {
+  u32 enabled=0;
+  if (!PE_parse_boot_argn("pipa-a11y-shortcut", &enabled, sizeof enabled) ||
+      (enabled != 1 && (enabled < 120 || enabled > 1500))) return;
+  if (!&native_legacy_gop_virtual || !&native_legacy_gop_width ||
+      !&native_legacy_gop_height || !&native_legacy_gop_bytes) return;
+  const u32 width=native_legacy_gop_width, height=native_legacy_gop_height;
+  volatile const u32 *fb=(volatile const u32 *)native_legacy_gop_virtual;
+  if (!fb || width != 1800 || height != 2880 ||
+      native_legacy_gop_bytes < (u64)width * height * 4) return;
+
+  line("a11yfb: ", "360x576");
+  static const char levels[]="0123456789abcdef";
+  for (u32 y=0; y<576; ++y) {
+    char row[361];
+    for (u32 x=0; x<360; ++x) {
+      const u32 p=fb[(u64)(y * 5 + 2) * width + x * 5 + 2];
+      const u32 luma=((p >> 16) & 255) * 77 + ((p >> 8) & 255) * 150 + (p & 255) * 29;
+      row[x]=levels[luma >> 12];
+    }
+    row[360]=0;
+    line("a11yfb: ", row);
   }
 }
 
@@ -1292,10 +1630,22 @@ static void display_row(unsigned slot, const char *text) {
   line("display: ", last[slot]);
 }
 
+extern unsigned pipa_swpac_process_samples(char *out, unsigned cap) __attribute__((weak_import));
+extern unsigned pipa_swpac_pid_sample_rows(char rows[][112]) __attribute__((weak_import));
+
+static void swpac_pid_status(void) {
+  if (&pipa_swpac_pid_sample_rows) {
+    char rows[9][112];
+    unsigned count = pipa_swpac_pid_sample_rows(rows);
+    for (unsigned i = 0; i < count; ++i) line("swpac pid: ", rows[i]);
+  }
+}
+extern unsigned native_legacy_swap_copy_gaps(char *out, unsigned cap) __attribute__((weak_import));
+
 static void display_status(void) {
   if (!&native_legacy_stage || !&native_legacy_gop_width || !&native_legacy_gop_height || !&native_legacy_swap_validation_calls ||
       !&native_legacy_transfer_calls || !&native_legacy_retirement_calls || !&native_legacy_client_calls) return;
-  char text[224];
+  char text[288];
   snprintf(text, sizeof text, "stage %u gop %ux%u swaps %u copies %u retired %u client calls %u unit scale %d/%u chosen %u rotation %u",
            native_legacy_stage, native_legacy_gop_width, native_legacy_gop_height, native_legacy_swap_validation_calls,
            native_legacy_transfer_calls, native_legacy_retirement_calls, native_legacy_client_calls,
@@ -1305,6 +1655,9 @@ static void display_status(void) {
   line("display: ", text);
   // The frame rate while the UI moves (LegacyDisplayProbe.cpp): swaps less than 200 ms apart, their gaps, submit-to-retire.
   if (&native_legacy_swap_pacing && native_legacy_swap_pacing(text, sizeof text)) line("display: ", text);
+  if (&native_legacy_swap_copy_gaps && native_legacy_swap_copy_gaps(text, sizeof text)) line("display: ", text);
+  if (&pipa_swpac_process_samples && pipa_swpac_process_samples(text, sizeof text)) line("swpac sample: ", text);
+  swpac_pid_status();
   // The scanout hand-off's retries and whether the refresh tick still runs (LegacyDisplayProbe.cpp): the two facts a round that draws
   // one or two frames and then nothing is decided by. A tick that stopped shows sent frozen and the age of its last fire growing,
   // while wants stays 1; an idle stop shows idle counting up instead.
@@ -1338,7 +1691,8 @@ extern volatile u32 native_buttons_mask __attribute__((weak_import));
 #define SAVE_KEYS 0xcu
 #define SAVE_PASSES 30u   // 3 s
 
-static u32 ramoops_pass_ms(u32 quiet) {return quiet ? PASS_MS_QUIET : PASS_MS;}
+// 2 = light: the normal 100 ms pass (key hold, cutoff) but only the rows below, every 10 s; no framebuffer reads or process rows.
+static u32 ramoops_pass_ms(u32 quiet) {return quiet == 1U ? PASS_MS_QUIET : PASS_MS;}
 static u32 ramoops_save_passes(u32 pass_ms) {
   u32 n = (SAVE_HOLD_MS + pass_ms - 1U) / pass_ms;
   return n ? n : 1U;
@@ -1346,15 +1700,23 @@ static u32 ramoops_save_passes(u32 pass_ms) {
 
 static void writer(void *argument, int result) {
   (void)argument; (void)result;
-  const u64 start = ticks(), limit = ticks_per_second() * restart_after;
+  const u64 start = ticks();
+  u64 limit = ticks_per_second() * restart_after;
   const u32 quiet = ramoops_quiet;
   const u32 pass_ms = ramoops_pass_ms(quiet);
   const u32 save_passes = ramoops_save_passes(pass_ms);
   for (u32 pass = 1;; ++pass) {
+    if (keep) {
+      volatile struct keep_head *head = (volatile struct keep_head *)keep;
+      head->passes = pass;
+      head->heartbeat = ticks();
+    }
     messages();
+    if (!display_started && ticks() - start > 25ull * ticks_per_second()) { display_started = 1; if (&pipa_display_start) pipa_display_start(); }
+    if (pon_reasons && pass % 1000 == 0) line("pon reasons 08-0f | c0-cf:", pon_reasons);
     panic_text(0);
     if (!quiet) {
-      if (pass % 100 == 0) {display_status(); cpu_status(); touch_status(); gpu_stack_status(); framebuffer_status(); process_status(0); ddr_status(); ufs_status();}
+      if (pass % 100 == 0) {display_status(); cpu_status(); cpu_load_status(); touch_status(); gpu_stack_status(); framebuffer_status(pass % 500 == 0); process_status(0); ddr_status(); ufs_status();}
       if (pass == 2000) process_status(1);   // the UI's stacks 200 s after the zone was mapped
       // Two corner crops every 50 s: a round can end on a panic before the 200 s mark (2026-10-24's unaligned_store round did), and
       // the crops of a round that turned the pages are the ones worth reading.
@@ -1370,17 +1732,40 @@ static void writer(void *argument, int result) {
       gpu_status(pass % 100 == 0);
       mdss_status(pass % 100 == 0);
       flip_status();
+    } else if (quiet == 2U && pass % 100 == 0) {
+      display_status(); cpu_status(); cpu_load_status(); battery_status(); thermal_status();
     }
+    if (quiet != 1U && pass % 600 == 0) l3_status(0);   // every 60 s: the boot-time row can leave the ring
     // The refresh tick's watchdog (NativeLegacyDisplay.cpp): a tick that stopped while the render server waits for it never comes back
     // by itself (the family arms it from kickSwapQueue, and a client waiting for a tick submits no swap), so ask every pass. While
     // ticks arrive this reads two words; when it arms one again the display rows' re= count shows it.
     if (&native_legacy_vsync_kick) native_legacy_vsync_kick();
+    if (&native_battery_low_mv && native_battery_low_mv) {
+      char text[64];
+      snprintf(text, sizeof text, "battery low, %u mV (pipa-battery-cutoff)", native_battery_low_mv);
+      line("restart into fastboot: ", text);
+      restart_into_fastboot();
+    }
+    const u32 request = pipa_restart_request;
+    if (request) {              // also without pipa-restart-after: the remote way into fastboot of an installed image
+      pipa_restart_request = 0;
+      restart_after = request;
+      limit = ticks() - start + ticks_per_second() * request;
+    }
     if (restart_after && ticks() - start >= limit) {
       display_status();
       gpu_stack_status();
-      framebuffer_status();
+      framebuffer_status(1);
       process_status(1);
       framebuffer_crops();
+      framebuffer_accessibility_capture();
+      // Driver rows again: the boot-time probe lines can be overwritten once the console ring wraps.
+      if (&pipa_audio_row[0] && pipa_audio_row[0]) line("audio: ", pipa_audio_row);
+      if (&pipa_audio_tune_row[0] && pipa_audio_tune_row[0]) line("audio tune: ", pipa_audio_tune_row);
+      if (&pipa_backlight_row[0] && pipa_backlight_row[0]) line("backlight: ", pipa_backlight_row);
+      if (&pipa_wifi_bhi_row[0][0])
+        for (unsigned i = 0; i < 6u; ++i)
+          if (pipa_wifi_bhi_row[i][0]) line("wifi: ", pipa_wifi_bhi_row[i]);
       char text[64];
       snprintf(text, sizeof text, "%u s after the zone was mapped (pipa-restart-after)", restart_after);
       line("restart into fastboot: ", text);
@@ -1397,7 +1782,7 @@ static void writer(void *argument, int result) {
         display_status();
         gpu_stack_status();
         gpu_status(1);
-        framebuffer_status();
+        framebuffer_status(1);
         process_status(1);
         messages();
         restart_into_fastboot();
@@ -1441,6 +1826,7 @@ void boot_progress_init(void) {line("", "boot_progress_init (stages kept until t
 void boot_progress_start(void) {
   volatile u8 *mapped = (volatile u8 *)ml_io_map(ZONE_BASE, ZONE_SIZE);
   if (!mapped) return;
+  keep_start();
   u64 daif = take();
   zone = mapped;
   static const char banner[] = "\n[xnu] ---- kernel: ramoops console zone mapped; the stages before it follow ----\n";
@@ -1453,8 +1839,9 @@ void boot_progress_start(void) {
   u32 quiet_arg = 0, perf_arg = 0;
   PE_parse_boot_argn("ramoops-quiet", &quiet_arg, sizeof quiet_arg);
   PE_parse_boot_argn("pipa-perf", &perf_arg, sizeof perf_arg);
-  ramoops_quiet = (quiet_arg == 1U || perf_arg == 1U) ? 1U : 0U;
-  if (ramoops_quiet) line("ramoops: ", "quiet mode active (2000 ms flush, periodic telemetry suppressed, crash/panic dumps preserved)");
+  ramoops_quiet = quiet_arg == 2U ? 2U : (quiet_arg == 1U || perf_arg == 1U) ? 1U : 0U;
+  if (ramoops_quiet == 2U) line("ramoops: ", "light mode (display, cpus, battery, charger and thermal rows every 10 s only)");
+  if (ramoops_quiet == 1U) line("ramoops: ", "quiet mode active (2000 ms flush, periodic telemetry suppressed, crash/panic dumps preserved)");
   u32 pon = prepare_warm_fastboot();
   ps_hold = (volatile u32 *)ml_io_map(PS_HOLD, 0x1000);
   volatile u8 *imem_page = (volatile u8 *)ml_io_map(IMEM_RESTART_REASON & ~0xFFFUL, 0x1000);
@@ -1463,6 +1850,24 @@ void boot_progress_start(void) {
   snprintf(text, sizeof text, "PON 0x%x (%s), PS_HOLD %s, after %u s, after a panic %u s", pon, pon ? "not prepared" : "warm, bootloader",
            ps_hold && imem ? "mapped" : "NOT mapped", restart_after, panic_restart_after);
   line("restart into fastboot: ", text);
+  snprintf(text, sizeof text, "%s, previous boot's log %s", keep ? "second copy and hardware marks on" : "NOT mapped",
+           keep_last ? "kept (kern.pipa_last_log)" : "not there");
+  line("keep: ", text);
+  // Why the power chip last went on, was reset or went off, before anything changes it: 0x08-0x0f and, on this second-generation
+  // block, 0xc0-0xcf (qpnp-power-on.c: on c0, warm reset c2, off c7, fault c8/c9, stage 3 ca, soft reset cb). A stop that comes back in
+  // macOS instead of fastboot has lost the reboot reason, and the memory with it.
+  if (ponObserver) {
+    static char row[96];
+    int at = 0;
+    for (u32 i = 0; i < 24; ++i) {
+      u8 value = 0;
+      const u8 address = (u8)(i < 8 ? 0x08 + i : 0xC0 + i - 8);
+      const int rc = spmi_read8(ponObserver, address, &value);
+      at += snprintf(row + at, sizeof row - (unsigned long)at, i == 8 ? " | %s%02x" : " %s%02x", rc ? "!" : "", value);
+    }
+    line("pon reasons 08-0f | c0-cf:", row);
+    pon_reasons = row;
+  }
   watchdog_start();
   snprintf(text, sizeof text, "about %u MHz (a counted loop against the counter)", cpu_mhz_estimate());
   line("boot cpu: ", text);
@@ -1471,6 +1876,13 @@ void boot_progress_start(void) {
   cpufreq(want_cpufreq == 1);
   if (want_cpufreq == 1) {
     snprintf(text, sizeof text, "about %u MHz after the request", cpu_mhz_estimate());
+    line("boot cpu: ", text);
+  }
+  u32 want_l3 = 0;
+  PE_parse_boot_argn("pipa-l3", &want_l3, sizeof want_l3);
+  l3_status(want_l3 == 1);
+  if (want_l3 == 1) {
+    snprintf(text, sizeof text, "about %u MHz after the L3 request", cpu_mhz_estimate());
     line("boot cpu: ", text);
   }
   void *thread = 0;
