@@ -47,6 +47,10 @@ public:
     IOReturn setBlanked(bool blanked);
     IOReturn setDimmed(bool dimmed);
     void publishTelemetry(void);
+
+private:
+    void publishCalibration(void);
+    void publishNits(uint32_t level);
 };
 #endif
 #endif

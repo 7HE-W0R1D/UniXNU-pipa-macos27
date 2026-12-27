@@ -33,6 +33,7 @@
 #include "PipaDisplay.h"
 extern "C" {
 #include "DisplayBoard.h"
+#include "PipaCrumbs.h"
 }
 
 extern "C" {
@@ -195,7 +196,10 @@ uint32_t dispRd32(void *vctx, int blk, uint32_t off) {
     if (blk >= DISP_BLK_MDSS && !ensureMdssMapped(c)) return 0xffffffffu;
     Region *r = selectRegion(c, blk);
     if (!r || !r->va || static_cast<uint64_t>(off) + 4u > r->len) return 0xffffffffu;
-    return *reinterpret_cast<volatile uint32_t *>(r->va + off);
+    const unsigned mark = pipa_crumb_begin(PIPA_CRUMB_DISPLAY, 0x10 + unsigned(blk), off, 0);
+    const uint32_t v = *reinterpret_cast<volatile uint32_t *>(r->va + off);
+    pipa_crumb_end(mark, v);
+    return v;
 }
 
 void dispWr32(void *vctx, int blk, uint32_t off, uint32_t val) {
@@ -203,8 +207,10 @@ void dispWr32(void *vctx, int blk, uint32_t off, uint32_t val) {
     if (blk >= DISP_BLK_MDSS && !ensureMdssMapped(c)) return;
     Region *r = selectRegion(c, blk);
     if (!r || !r->va || static_cast<uint64_t>(off) + 4u > r->len) return;
+    const unsigned mark = pipa_crumb_begin(PIPA_CRUMB_DISPLAY, (0x10 + unsigned(blk)) | PIPA_CRUMB_WRITE, off, val);
     *reinterpret_cast<volatile uint32_t *>(r->va + off) = val;
     __asm__ volatile("dsb sy" ::: "memory");
+    pipa_crumb_end(mark, val);
 }
 
 void dispUdelay(void *, uint32_t us) {
@@ -224,8 +230,27 @@ void cleanDcacheToPoc(const void *base, size_t bytes) {
 
 // Allocate a single < 4 GiB physically contiguous 4 KiB page for 32-bit DSI_DMA_BASE.
 // Returns false cleanly when no physical memory below 4 GiB is available (never truncates a >4 GiB PA).
+// XNU on pipa holds almost no memory below 4 GiB (PipaWifiPcie.cpp, stage 4), and DSI_DMA_BASE has 32 bits. The fallback command
+// page is the last whole page of the firmware's boot frame buffer: reserved from XNU, not scanned out once macOS draws, and
+// reachable by the display's streams, which read that buffer at boot. Its pixels are the bottom rows of the boot console.
+bool ensureDcsInBootFrame(DisplayCtx *c) {
+    const uint64_t fb = c->state.scanout_fb_pa & 0xffffffffULL;
+    const uint64_t bytes = static_cast<uint64_t>(DISP_PANEL_WIDTH) * 4u * DISP_PANEL_HEIGHT;
+    if (!c->state.handoff_active || !fb || (fb & 0xfffULL) || fb + bytes > 0xfffff000ULL) return false;
+    const uint64_t pa = fb + ((bytes - 4096u) & ~0xfffULL);
+    IODeviceMemory *mem = IODeviceMemory::withRange(pa, 4096u);
+    if (!mem) return false;
+    IOMemoryMap *map = mem->map(kIOMapAnywhere | kIOMapWriteCombineCache);
+    mem->release();
+    if (!map) return false;
+    c->dcs_dma_va = reinterpret_cast<uint8_t *>(map->getVirtualAddress());
+    c->dcs_dma_pa = pa;
+    IOLog("PipaDisplay: command page in the boot frame buffer at pa 0x%llx\n", static_cast<unsigned long long>(pa));
+    return c->dcs_dma_va != nullptr;   // the map stays for good
+}
+
 bool ensureDcsDmaBuffer(DisplayCtx *c) {
-    if (c->dcs_dma_va && c->dcs_dma_pa && c->dcs_dma_pa <= 0xfffff000ULL) return true;
+    if (c->dcs_dma_va && c->dcs_dma_pa && c->dcs_dma_pa <= 0xfffff000ULL) return true;   // also the boot frame page
     if (c->dcs_dma_desc) return false;
     IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task,
@@ -421,6 +446,11 @@ void displayWorker(void *, wait_result_t) {
         if (meas > 0u) gDisp.state.measured_hz = meas;
     }
 
+    // The DSI command page, made now: pipa_display_sleep sends commands with interrupts masked and cannot allocate.
+    // Only here, after the stages: what the boot itself sends to the panel stays as it was (nothing, without a low page).
+    if (gDisp.state.stage_done >= 4u && gDisp.mdss_mapped && !ensureDcsDmaBuffer(&gDisp) && !ensureDcsInBootFrame(&gDisp))
+        IOLog("PipaDisplay: no command page below 4 GiB: sleep leaves the panel on\n");
+
     publishStats(gDisp.state);
     IOLog("PipaDisplay: %s\n", native_display_row);
     IOLog("PipaDisplay: hw dsi0=%08x/%08x dsi1=%08x/%08x intf=%x/%x phy=%x/%x hsync=%08x vsync=%08x\n",
@@ -475,6 +505,72 @@ extern "C" void pipa_display_probe(void) {
     if (kernel_thread_start(displayWorker, nullptr, &th) == KERN_SUCCESS && th != THREAD_NULL) {
         thread_deallocate(th);
     }
+}
+
+// For a sleep (PipaPlatformSleep.cpp): boot core, interrupts masked, the other cores off, so no lock is taken and IODelay waits.
+// Off: DCS display-off and sleep-in (the panel keeps its registers while its rails stay up, and they do), both interface timing
+// engines off, then, when asked, the display clock branches gated. Nothing may touch a DPU register until pipa_display_wake.
+namespace {
+const uint32_t kSleepCbcr[] = {DISP_CC_MDSS_PCLK0_CBCR, DISP_CC_MDSS_PCLK1_CBCR, DISP_CC_MDSS_BYTE0_CBCR,
+    DISP_CC_MDSS_BYTE0_INTF_CBCR, DISP_CC_MDSS_BYTE1_CBCR, DISP_CC_MDSS_BYTE1_INTF_CBCR, DISP_CC_MDSS_ESC0_CBCR,
+    DISP_CC_MDSS_ESC1_CBCR, DISP_CC_MDSS_ROT_CBCR, DISP_CC_MDSS_MDP_LUT_CBCR, DISP_CC_MDSS_VSYNC_CBCR, DISP_CC_MDSS_MDP_CBCR};
+constexpr unsigned kSleepCbcrCount = sizeof kSleepCbcr / sizeof kSleepCbcr[0];
+uint32_t gSleepCbcrOn;            // bit i: branch i was enabled and is gated
+uint32_t gSleepIntf[2];
+bool gSleepPanelOff;
+
+int sleepDcs(uint8_t command) {
+    return dispSendDcs(&gDisp, DISP_MIPI_DSI_DCS_SHORT_WRITE, &command, 1u);
+}
+}  // namespace
+
+// 0 done; -19 the display is not this driver's to stop; else the DCS error, as a two-digit pair (display-off, sleep-in).
+extern "C" int pipa_display_sleep(int gate_clocks) {
+    if (!gDisp.started || !gDisp.state.clocks_safe || !gDisp.mdss_mapped || gSleepPanelOff) return -19;
+    if (!gDisp.dcs_dma_va) return -75;   // no command page: the panel cannot be told to sleep
+    const uint32_t intf[2] = {DISP_DPU_INTF1_OFF + DISP_INTF_TIMING_ENGINE_EN, DISP_DPU_INTF2_OFF + DISP_INTF_TIMING_ENGINE_EN};
+    const int off = sleepDcs(0x28u);      // set_display_off
+    IODelay(20000);
+    const int in = sleepDcs(0x10u);       // enter_sleep_mode
+    IODelay(120000);
+    for (unsigned i = 0; i < 2; ++i) {
+        gSleepIntf[i] = dispRd32(&gDisp, DISP_BLK_DPU, intf[i]);
+        dispWr32(&gDisp, DISP_BLK_DPU, intf[i], 0u);
+    }
+    IODelay(40000);                       // the frame in flight ends
+    gSleepCbcrOn = 0;
+    if (gate_clocks) {
+        for (unsigned i = 0; i < kSleepCbcrCount; ++i) {
+            const uint32_t value = dispRd32(&gDisp, DISP_BLK_DISPCC, kSleepCbcr[i]);
+            if (!(value & 1u)) continue;
+            dispWr32(&gDisp, DISP_BLK_DISPCC, kSleepCbcr[i], value & ~1u);
+            gSleepCbcrOn |= 1u << i;
+        }
+    }
+    gSleepPanelOff = true;
+    return (off ? 10 * (off == -110 ? 1 : 2) : 0) + (in ? (in == -110 ? 1 : 2) : 0);
+}
+
+extern "C" int pipa_display_wake(void) {
+    if (!gSleepPanelOff) return -19;
+    int failed = 0;
+    for (unsigned i = kSleepCbcrCount; i-- > 0;) {
+        if (!(gSleepCbcrOn & (1u << i))) continue;
+        dispWr32(&gDisp, DISP_BLK_DISPCC, kSleepCbcr[i], dispRd32(&gDisp, DISP_BLK_DISPCC, kSleepCbcr[i]) | 1u);
+        unsigned polls = 0;
+        while (polls < 200 && (dispRd32(&gDisp, DISP_BLK_DISPCC, kSleepCbcr[i]) & DISP_CBCR_CLK_OFF)) {IODelay(5); ++polls;}
+        if (polls == 200) ++failed;
+    }
+    const uint32_t intf[2] = {DISP_DPU_INTF1_OFF + DISP_INTF_TIMING_ENGINE_EN, DISP_DPU_INTF2_OFF + DISP_INTF_TIMING_ENGINE_EN};
+    // The slave interface first, the master (INTF1) last, so both start on the master's edge.
+    for (unsigned i = 2; i-- > 0;) dispWr32(&gDisp, DISP_BLK_DPU, intf[i], gSleepIntf[i]);
+    IODelay(20000);
+    const int out = sleepDcs(0x11u);      // exit_sleep_mode
+    IODelay(120000);
+    const int on = sleepDcs(0x29u);       // set_display_on
+    IODelay(20000);
+    gSleepPanelOff = false;
+    return failed * 100 + (out ? 10 : 0) + (on ? 1 : 0);
 }
 
 extern "C" int pipa_display_set_refresh_hz(uint32_t hz) {

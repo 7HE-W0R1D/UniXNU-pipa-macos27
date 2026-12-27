@@ -7,6 +7,7 @@
 //   2  vote GCC wrap1 + s3 clocks, configure I2C11 pins (GPIO 60/61 SOUTH func 1), verify GENI_SE_I2C, program 400 kHz SCL
 //   3  read-only I2C register dump of KTZ8866 @ 0x11 (DEVICE_ID, BL_CFG1/2, BRT_LSB/MSB, BL_EN, LCD_BIAS_CFG1, FLAG)
 //   4  full brightness/blank control + publish IOKit `PipaBacklight` display backlight service for macOS/iPadOS
+//   5  stage 4, then lower to ktz_selftest_target(boot) for 1.5 s, read back, and always restore the boot brightness
 //
 // Hardware safety:
 //   - Never modifies KTZ_REG_LCD_BIAS_CFG1 (0x09) or bl_vddpos/bl_vddneg (GPIO 130/131) so UEFI LCD bias rails and the
@@ -17,10 +18,12 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include <libkern/c++/OSString.h>
+#include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
 #include "BacklightBoard.h"
 #include "PipaBacklight.h"
@@ -28,6 +31,7 @@
 extern "C" {
 int snprintf(char *, unsigned long, const char *, ...);
 int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+void IOSleep(unsigned milliseconds);
 }
 
 char pipa_backlight_row[128];
@@ -64,6 +68,12 @@ struct BacklightState {
 BacklightState gBl;
 PipaBacklight *gService = nullptr;
 
+// AppleARMPlatform's AppleARMBacklight class. The kernel contains it, but pipa has no device for it. CoreBrightness (corebrightnessd)
+// takes a service for the built-in display's backlight only when the service conforms to that class, so getMetaClass answers it once
+// the service is published. IOService stays in that chain; a dynamic cast to PipaBacklight does not work afterwards.
+// Same method as UniXNU-sheng package/AppleARMBacklight.cpp (BSD-2-Clause-Patent).
+const OSMetaClass *gAppleClass = nullptr;
+
 bool mapRegion(uint64_t phys, uint64_t len, Region &out) {
     IODeviceMemory *mem = IODeviceMemory::withRange(phys, len);
     if (!mem) return false;
@@ -91,8 +101,10 @@ void updateRow(const char *note) {
 }
 
 int waitClkReady(uintptr_t base, uint32_t offset) {
+    // Only the S_AHB branch has a hwcg register on this path (gcc-sm8250.c, Linux v6.6).
+    const int hasHwcg = (base == gBl.gccWrap1.va && offset == (BL_HALT_S_AHB & 0xFFFu)) ? 1 : 0;
     for (uint32_t i = 0; i < kPollLimit; ++i) {
-        if ((rd32(base, offset) & BL_CBCR_CLK_OFF) == 0) return 0;
+        if (bl_branch_ready(rd32(base, offset), hasHwcg)) return 0;
         IODelay(2);
     }
     return -10;
@@ -121,10 +133,10 @@ int geniI2cInitBus(uintptr_t se) {
     wr32(se, BL_GENI_DMA_MODE_EN, 0); // FIFO mode
     wr32(se, BL_GENI_BYTE_GRAN, 0);   // 8-bit packing granularity
     // Pack 4 bytes/word little-endian for FIFO mode (standard 8-bit packing vector).
-    wr32(se, BL_GENI_TX_PACKING_CFG0, 0x00000080u | (7u << 0) | (1u << 4) | (7u << 10) | (1u << 14));
-    wr32(se, BL_GENI_TX_PACKING_CFG1, (7u << 0) | (1u << 4) | (7u << 10) | (1u << 14) | (1u << 20));
-    wr32(se, BL_GENI_RX_PACKING_CFG0, 0x00000080u | (7u << 0) | (1u << 4) | (7u << 10) | (1u << 14));
-    wr32(se, BL_GENI_RX_PACKING_CFG1, (7u << 0) | (1u << 4) | (7u << 10) | (1u << 14) | (1u << 20));
+    wr32(se, BL_GENI_TX_PACKING_CFG0, BL_GENI_I2C_PACK_0);
+    wr32(se, BL_GENI_TX_PACKING_CFG1, BL_GENI_I2C_PACK_1);
+    wr32(se, BL_GENI_RX_PACKING_CFG0, BL_GENI_I2C_PACK_0);
+    wr32(se, BL_GENI_RX_PACKING_CFG1, BL_GENI_I2C_PACK_1);
     wr32(se, BL_GENI_SER_M_CLK_CFG, bl_geni_ser_m_clk_cfg(BL_I2C_400K_CLK_DIV));
     wr32(se, BL_I2C_SCL_COUNTERS,
          bl_geni_i2c_scl_counters(BL_I2C_400K_T_HIGH, BL_I2C_400K_T_LOW, BL_I2C_400K_T_CYCLE));
@@ -238,7 +250,18 @@ int mapHardware(void) {
 
 } // namespace
 
-OSDefineMetaClassAndStructors(PipaBacklight, IOService)
+// OSDefineMetaClassAndStructors(PipaBacklight, IOService), with getMetaClass answering gAppleClass when it is set.
+PipaBacklight::MetaClass PipaBacklight::gMetaClass;
+const OSMetaClass * const PipaBacklight::metaClass = &PipaBacklight::gMetaClass;
+const OSMetaClass * const PipaBacklight::superClass = &IOService::gMetaClass;
+PipaBacklight::PipaBacklight(const OSMetaClass *meta) : IOService(meta) {}
+PipaBacklight::~PipaBacklight() {}
+const OSMetaClass *PipaBacklight::getMetaClass() const {
+    const OSMetaClass *apple = __atomic_load_n(&gAppleClass, __ATOMIC_ACQUIRE);
+    return apple ? apple : &gMetaClass;
+}
+OSMetaClassConstructorInit(PipaBacklight, IOService, )
+OSDefineDefaultStructors(PipaBacklight, IOService)
 
 bool PipaBacklight::start(IOService *provider) {
     if (!IOService::start(provider)) return false;
@@ -248,12 +271,88 @@ bool PipaBacklight::start(IOService *provider) {
     setProperty("I2CBus", "i2c11");
     setProperty("MaxBrightness", static_cast<uint64_t>(KTZ_MAX_BRIGHTNESS), 32);
     publishTelemetry();
+    // backlight-control=0 leaves the macOS brightness slider out.
+    uint32_t control = 1u;
+    PE_parse_boot_argn("backlight-control", &control, sizeof control);
+    if (control) {
+        publishCalibration();
+        publishNits(gBl.activeBrightness);
+        const OSSymbol *name = OSSymbol::withCString("AppleARMBacklight");
+        const OSMetaClass *apple = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
+        OSSafeReleaseNULL(name);
+        if (apple) {
+            // The kernel's sandbox grant lets these processes set the properties of this service.
+            setProperty("NativeSandboxGrantProcess", "WindowServer,corebrightnessd");
+            setProperty("backlight-control", true);
+            // macOS BrightnessControl refuses to write to an AppleARMBacklight without this one-byte flag.
+            const uint8_t force = 1u;
+            if (OSData *data = OSData::withBytes(&force, sizeof force)) {
+                setProperty("force-brightness-control", data);
+                data->release();
+            }
+            __atomic_store_n(&gAppleClass, apple, __ATOMIC_RELEASE);
+        }
+        IOLog("PipaBacklight: macOS brightness control %s\n", apple ? "published" : "missing (no AppleARMBacklight class)");
+    }
     registerService();
     return true;
 }
 
 void PipaBacklight::stop(IOService *provider) {
     IOService::stop(provider);
+}
+
+// What CoreBrightness needs to build the display's slider: a table of nits at equally spaced slider positions, the product limits and
+// the panel limits. All are 16.16 except LminProduct and LmidProduct, which it reads as plain numbers.
+void PipaBacklight::publishCalibration(void) {
+    const int32_t table[] = {(int32_t)(KTZ_MIN_NITS << 16), (int32_t)(KTZ_MID_NITS << 16), (int32_t)(KTZ_MAX_NITS << 16)};
+    if (OSData *data = OSData::withBytes(table, sizeof table)) {
+        setProperty("backlight-marketing-table", data);
+        data->release();
+    }
+    if (OSData *data = OSData::withBytes(&table[2], sizeof table[2])) {
+        setProperty("LmaxProduct", data);
+        data->release();
+    }
+    setProperty("LminProduct", static_cast<uint64_t>(KTZ_MIN_NITS), 32);
+    setProperty("LmidProduct", static_cast<uint64_t>(KTZ_MID_NITS), 32);
+    OSDictionary *calibration = OSDictionary::withCapacity(6);
+    if (!calibration) return;
+    const struct { const char *key; uint32_t nits; } fields[] = {
+        {"lMinProduct", KTZ_MIN_NITS}, {"lMidProduct", KTZ_MID_NITS}, {"lMaxProduct", KTZ_MAX_NITS},
+        {"lMinPanel", KTZ_MIN_NITS},   {"lMidPanel", KTZ_MID_NITS},   {"lMaxPanel", KTZ_MAX_NITS}};
+    for (const auto &field : fields) {
+        if (OSNumber *number = OSNumber::withNumber(static_cast<uint64_t>(field.nits) << 16, 32)) {
+            calibration->setObject(field.key, number);
+            number->release();
+        }
+    }
+    setProperty("backlight-calibration-parameters", calibration);
+    calibration->release();
+}
+
+// IODisplayParameters: the range and the current value, in millinits and in levels.
+void PipaBacklight::publishNits(uint32_t level) {
+    const struct { const char *key; uint32_t min, max, value; } ranges[] = {
+        {"BrightnessMilliNits", KTZ_MIN_NITS * 1000u, KTZ_MAX_NITS * 1000u, ktz_millinits_for_level(level)},
+        {"brightness", 0u, KTZ_MAX_BRIGHTNESS, level}};
+    OSDictionary *parameters = OSDictionary::withCapacity(2);
+    if (!parameters) return;
+    for (const auto &range : ranges) {
+        OSDictionary *entry = OSDictionary::withCapacity(3);
+        if (!entry) continue;
+        const struct { const char *key; uint32_t value; } items[] = {{"min", range.min}, {"max", range.max}, {"value", range.value}};
+        for (const auto &item : items) {
+            if (OSNumber *number = OSNumber::withNumber(static_cast<uint64_t>(item.value), 32)) {
+                entry->setObject(item.key, number);
+                number->release();
+            }
+        }
+        parameters->setObject(range.key, entry);
+        entry->release();
+    }
+    setProperty("IODisplayParameters", parameters);
+    parameters->release();
 }
 
 void PipaBacklight::publishTelemetry(void) {
@@ -297,6 +396,23 @@ IOReturn PipaBacklight::setProperties(OSObject *properties) {
     if (OSBoolean *dimObj = OSDynamicCast(OSBoolean, dict->getObject("dim"))) {
         IOReturn r = setDimmed(dimObj->isTrue());
         if (r != kIOReturnSuccess) return r;
+    }
+    if (OSNumber *nits = OSDynamicCast(OSNumber, dict->getObject("brightness-nits"))) {
+        // corebrightnessd, on every step of its own fade. While the display sleeps (blanked) the level is only kept for the wake, so
+        // a late request cannot light the panel.
+        const uint32_t level = ktz_level_for_nits(static_cast<int32_t>(nits->unsigned32BitValue()));
+        if (!gBl.lock || !gBl.hwReady) return kIOReturnNotReady;
+        IOLockLock(gBl.lock);
+        const bool changed = level != gBl.activeBrightness;
+        gBl.activeBrightness = level;
+        const int rc = changed && !gBl.blanked ? applyDisplayStateLocked() : 0;
+        updateRow("nits");
+        IOLockUnlock(gBl.lock);
+        if (changed) {
+            publishNits(level);
+            publishTelemetry();
+        }
+        return rc ? kIOReturnIOError : kIOReturnSuccess;
     }
     if (OSNumber *brtObj = OSDynamicCast(OSNumber, dict->getObject("brightness"))) {
         return setBrightnessRaw(brtObj->unsigned32BitValue());
@@ -355,6 +471,46 @@ extern "C" int pipa_backlight_set_dim(int dim) {
     return rc;
 }
 
+static int readBrightnessState(uint32_t *brt, uint8_t *en, uint8_t *flag) {
+    uint8_t lsb = 0, msb = 0;
+    IOLockLock(gBl.lock);
+    int rc = ktzReadRegLocked(KTZ_REG_BRT_LSB, &lsb);
+    if (!rc) rc = ktzReadRegLocked(KTZ_REG_BRT_MSB, &msb);
+    if (!rc) rc = ktzReadRegLocked(KTZ_REG_BL_EN, en);
+    if (!rc) rc = ktzReadRegLocked(KTZ_REG_FLAG, flag);
+    IOLockUnlock(gBl.lock);
+    *brt = ktz_decode_brightness(lsb, msb);
+    return rc;
+}
+
+// Bounded control check: lower, read back, then always restore the boot brightness. Never blanks, never touches bias.
+static void runBrightnessSelfTest(void) {
+    const uint32_t boot = gBl.currentBrightness;
+    const uint32_t target = ktz_selftest_target(boot);
+    if (!target) {
+        IOLog("PipaBacklight: self-test skipped (boot brightness %u)\n", boot);
+        return;
+    }
+    uint32_t low = 0, back = 0;
+    uint8_t en1 = 0, flag1 = 0, en2 = 0, flag2 = 0;
+    int read1 = -1, read2 = -1;
+    int set1 = pipa_backlight_set_brightness(target);
+    if (!set1) {
+        IOSleep(1500);
+        read1 = readBrightnessState(&low, &en1, &flag1);
+    }
+    int set2 = pipa_backlight_set_brightness(boot);
+    if (!set2) {
+        IOSleep(500);
+        read2 = readBrightnessState(&back, &en2, &flag2);
+    }
+    const bool pass = !set1 && !read1 && !set2 && !read2 && low == target && back == boot &&
+                      (en1 & KTZ_BL_EN_BIT) && (en2 & KTZ_BL_EN_BIT) && !flag1 && !flag2;
+    updateRow(pass ? "selftest-pass" : "selftest-fail");
+    IOLog("PipaBacklight: self-test %s set=%u read=%u en=%02x flag=%02x rc=%d/%d restore=%u read=%u en=%02x flag=%02x rc=%d/%d\n",
+          pass ? "PASS" : "FAIL", target, low, en1, flag1, set1, read1, boot, back, en2, flag2, set2, read2);
+}
+
 extern "C" void pipa_backlight_probe(void) {
     static int started = 0;
     if (started) return;
@@ -403,7 +559,13 @@ extern "C" void pipa_backlight_probe(void) {
         (rc = waitClkReady(gBl.gccWrap1.va, BL_HALT_S3 & 0xFFFu)) != 0) {
         pipa_backlight_error = rc;
         updateRow("clk-fail");
-        IOLog("PipaBacklight: QUP1/SE3 clock wait failed (%d)\n", rc);
+        IOLog("PipaBacklight: QUP1/SE3 clock wait failed (%d) vote=%08x m=%08x s=%08x core=%08x core2x=%08x se3=%08x\n",
+              rc, rd32(gBl.gccVote.va, BL_GCC_VOTE_ENABLE & 0xFFFu),
+              rd32(gBl.gccWrap1.va, BL_HALT_M_AHB & 0xFFFu),
+              rd32(gBl.gccWrap1.va, BL_HALT_S_AHB & 0xFFFu),
+              rd32(gBl.gccCore1.va, BL_HALT_CORE & 0xFFFu),
+              rd32(gBl.gccCore1.va, BL_HALT_CORE_2X & 0xFFFu),
+              rd32(gBl.gccWrap1.va, BL_HALT_S3 & 0xFFFu));
         return;
     }
 
@@ -471,6 +633,7 @@ extern "C" void pipa_backlight_probe(void) {
         pipa_backlight_stage_done = 4u;
         updateRow("published");
         IOLog("PipaBacklight: IOKit service published (brt=%u/%u)\n", gBl.currentBrightness, KTZ_MAX_BRIGHTNESS);
+        if (stage >= 5u) runBrightnessSelfTest();
     } else {
         if (svc) svc->release();
         pipa_backlight_error = -40;

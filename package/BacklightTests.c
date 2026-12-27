@@ -16,6 +16,9 @@ int main(void) {
     CHECK(BL_GCC_VOTE_ENABLE == 0x52008u);
     CHECK(BL_VOTE_ALL == ((1u << 18) | (1u << 19) | (1u << 20) | (1u << 21) | (1u << 25)));
     CHECK(BL_HALT_M_AHB == 0x18004u && BL_HALT_S_AHB == 0x18008u && BL_HALT_S3 == 0x1839cu);
+    // Device-measured S_AHB CBCR 0x80000002 (CLK_OFF + HW_CTL) counts as ready only for the hwcg branch.
+    CHECK(bl_branch_ready(0x80000002u, 1) == 1 && bl_branch_ready(0x80000002u, 0) == 0);
+    CHECK(bl_branch_ready(0x80000000u, 1) == 0 && bl_branch_ready(0x00004220u, 0) == 1);
     CHECK(BL_HALT_CORE == 0x23138u && BL_HALT_CORE_2X == 0x23140u && BL_S3_RCG == 0x183a0u);
 
     // 2. Verify TLMM tile addresses for i2c11 (GPIO 60/61 SOUTH), LCD bias (130/131 SOUTH), and HWEN (139 WEST).
@@ -58,10 +61,23 @@ int main(void) {
     // 1 ms -> off_time = ilog2(1)+1 = 1 -> (1<<4)|1 = 0x11.
     CHECK(ktz_dimming_reg(KTZ_PIPA_LED_EN_RAMP_MS) == 0x11u);
     CHECK(ktz_dimming_reg(0u) == 0x00u);
-    CHECK(ktz_dim_brightness(1000u) == 250u);
+    CHECK(ktz_dim_brightness(1000u) == 543u);
     CHECK(ktz_dim_brightness(100u) == KTZ_DIM_MIN_BRIGHTNESS);
     CHECK(ktz_dim_brightness(32u) == 32u);
     CHECK(ktz_dim_brightness(0u) == 0u);
+    CHECK(ktz_selftest_target(1009u) == 504u);   // device-measured boot brightness
+    CHECK(ktz_selftest_target(400u) == 256u && ktz_selftest_target(256u) == 0u);
+    CHECK(ktz_selftest_target(0u) == 0u && ktz_selftest_target(5000u) == 1023u);
+
+    // 6. macOS brightness in 16.16 nits: proportional to the LED current on the chip's curve, full scale at the top, and never dark at the bottom.
+    CHECK(ktz_level_for_nits((int32_t)(KTZ_MAX_NITS << 16)) == KTZ_MAX_BRIGHTNESS);
+    CHECK(ktz_level_for_nits(0x7fffffff) == KTZ_MAX_BRIGHTNESS);
+    CHECK(ktz_level_for_nits((int32_t)(KTZ_MIN_NITS << 16)) == 229u);
+    CHECK(ktz_level_for_nits(0) == 229u && ktz_level_for_nits(-65536) == 229u);
+    CHECK(ktz_level_for_nits(250 << 16) == 1819u);
+    CHECK(ktz_level_for_nits(344 << 16) == 1924u);   // Xiaomi's bl_level_remap[1407], the same share: 1911
+    CHECK(ktz_millinits_for_level(KTZ_MAX_BRIGHTNESS) == KTZ_MAX_NITS * 1000u && ktz_millinits_for_level(0u) == 0u);
+    CHECK(ktz_level_for_nits((int32_t)(((int64_t)ktz_millinits_for_level(1009u) << 16) / 1000)) == 1009u);
 
     puts("PASS: pipa backlight board (i2c11 QUP1 SE3, TLMM tiles, GENI 400kHz, KTZ8866 11-bit & ramp)");
     return 0;

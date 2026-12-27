@@ -47,6 +47,9 @@
 #define BL_HALT_CORE_2X         0x23140u
 #define BL_S3_RCG               0x183a0u    // gcc_qupv3_wrap1_s3_clk_src cmd_rcgr
 #define BL_CBCR_CLK_OFF         (1u << 31)
+// gcc_qupv3_wrap_1_s_ahb_clk: hwcg_reg 0x18008 bit 1 (gcc-sm8250.c, Linux v6.6). In HW_CTL mode clk_branch_wait
+// skips the CLK_OFF check (clk-branch.c L71): hardware gates the branch, so CLK_OFF may stay set while voted on.
+#define BL_CBCR_HW_CTL          (1u << 1)
 
 // TLMM: sm8250.dtsi pinctrl@f100000 (WEST +0x100000, SOUTH +0x500000, NORTH +0x900000 from 0x0f000000).
 #define BL_TLMM_BASE            0x0f000000ULL
@@ -99,6 +102,7 @@
 #define KTZ_MAX_BRIGHTNESS      2047u       // 11-bit full scale
 #define KTZ_DEFAULT_BRIGHTNESS  1500u       // Linux ktz8866.c DEFAULT_BRIGHTNESS
 #define KTZ_DIM_MIN_BRIGHTNESS  64u
+#define KTZ_QUARTER_LIGHT       457u        // levels down for a quarter of the light: ln 4 / ln 1.003040572
 
 // GENI SE common and I2C registers (include/linux/soc/qcom/geni-se.h & drivers/i2c/busses/i2c-qcom-geni.c).
 #define BL_GENI_FORCE_DEFAULT   0x020u
@@ -122,6 +126,9 @@
 #define BL_GENI_M_IRQ_EN        0x614u
 #define BL_GENI_M_IRQ_CLEAR     0x618u
 #define BL_GENI_TX_FIFO0        0x700u
+// Four 8-bit FIFO vectors, shifting each I2C byte MSB first.
+#define BL_GENI_I2C_PACK_0     0x0007f8feu
+#define BL_GENI_I2C_PACK_1     0x000ffefeu
 #define BL_GENI_RX_FIFO0        0x780u
 #define BL_GENI_TX_FIFO_STATUS  0x800u
 #define BL_GENI_RX_FIFO_STATUS  0x804u
@@ -172,6 +179,12 @@ static inline uint32_t bl_pin_cfg(unsigned func, unsigned drive_code, unsigned p
     return (pull & 3u) | ((func & 15u) << 2) | ((drive_code & 7u) << 6) | ((oe ? 1u : 0u) << 9);
 }
 
+// Readiness of a voted branch: running, or (for a branch with a hwcg register) under hardware clock gating.
+static inline int bl_branch_ready(uint32_t cbcr, int has_hwcg) {
+    if (has_hwcg && (cbcr & BL_CBCR_HW_CTL)) return 1;
+    return (cbcr & BL_CBCR_CLK_OFF) == 0u;
+}
+
 static inline unsigned bl_geni_proto(uint32_t fw_rev_ro) {
     return (fw_rev_ro >> BL_GENI_FW_PROTO_SHIFT) & BL_GENI_FW_PROTO_MASK;
 }
@@ -195,6 +208,37 @@ static inline uint32_t ktz_clamp_brightness(uint32_t value) {
     return (value > KTZ_MAX_BRIGHTNESS) ? KTZ_MAX_BRIGHTNESS : value;
 }
 
+// The chip maps its level exponentially (BL_CFG1 0x33 in Xiaomi's driver, 0xb3 read on the tablet: bit 3 clear): LED current = full scale
+// * 1.003040572^level / 500 (KTZ8866 datasheet 04b), and Xiaomi's driver converts with its table bl_level_remap. This is
+// 1.003040572^(level - 2047), in 2^-32.
+static inline uint64_t ktz_current_q32(uint32_t level) {
+    uint64_t out = 1ull << 32, step = 4281947726ull;                  // 2^32 / 1.003040572
+    for (uint32_t below = KTZ_MAX_BRIGHTNESS - ktz_clamp_brightness(level); below; below >>= 1) {
+        if (below & 1u) out = (out * (step >> 1)) >> 31;
+        step = ((step >> 1) * step) >> 31;
+    }
+    return out;
+}
+// macOS CoreBrightness works in nits (signed 16.16). The panel's luminance has not been measured: the range only sets the slider's
+// scale, proportional to the LED current. The lowest slider position stays visible; display sleep turns the backlight off separately.
+#define KTZ_MIN_NITS            2u
+#define KTZ_MID_NITS            140u
+#define KTZ_MAX_NITS            500u
+static inline uint32_t ktz_level_for_nits(int32_t fixed) {
+    const int64_t low = (int64_t)KTZ_MIN_NITS << 16, high = (int64_t)KTZ_MAX_NITS << 16;
+    const int64_t nits = fixed < low ? low : fixed > high ? high : fixed;
+    const uint64_t want = ((uint64_t)nits << 32) / (uint64_t)high;    // at most 500 * 2^48
+    uint32_t below = 0, above = KTZ_MAX_BRIGHTNESS;                    // the lowest level that gives at least that much light
+    while (below < above) {
+        const uint32_t middle = (below + above) / 2u;
+        if (ktz_current_q32(middle) >= want) above = middle; else below = middle + 1u;
+    }
+    return above;
+}
+static inline uint32_t ktz_millinits_for_level(uint32_t level) {
+    return level ? (uint32_t)((ktz_current_q32(level) * (KTZ_MAX_NITS * 1000u)) >> 32) : 0u;
+}
+
 static inline uint8_t ktz_encode_lsb(uint32_t brightness) {
     return (uint8_t)(ktz_clamp_brightness(brightness) & 0x7u);
 }
@@ -205,6 +249,16 @@ static inline uint8_t ktz_encode_msb(uint32_t brightness) {
 
 static inline uint32_t ktz_decode_brightness(uint8_t lsb, uint8_t msb) {
     return ((uint32_t)msb << 3) | ((uint32_t)lsb & 0x7u);
+}
+
+// pipa-backlight=5 self-test: half the boot brightness, at least 256, never above it; 0 skips the test (never blanks).
+#define KTZ_SELFTEST_MIN_BRIGHTNESS 256u
+static inline uint32_t ktz_selftest_target(uint32_t boot) {
+    boot = ktz_clamp_brightness(boot);
+    if (boot == 0u) return 0u;
+    uint32_t target = boot / 2u;
+    if (target < KTZ_SELFTEST_MIN_BRIGHTNESS) target = KTZ_SELFTEST_MIN_BRIGHTNESS;
+    return (target < boot) ? target : 0u;
 }
 
 static inline uint32_t ktz_percent_to_raw(unsigned percent) {
@@ -262,7 +316,7 @@ static inline uint8_t ktz_dimming_reg(unsigned ramp_ms) {
 
 static inline uint32_t ktz_dim_brightness(uint32_t active) {
     if (active == 0u) return 0u;
-    uint32_t dim = active / 4u;
+    uint32_t dim = active > KTZ_QUARTER_LIGHT ? active - KTZ_QUARTER_LIGHT : 0u;
     if (dim < KTZ_DIM_MIN_BRIGHTNESS) dim = KTZ_DIM_MIN_BRIGHTNESS;
     if (dim > active) dim = active;
     return dim;

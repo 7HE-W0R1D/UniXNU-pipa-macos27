@@ -130,6 +130,22 @@ void native_legacy_pm_observed(unsigned stage,IOReturn status,unsigned long ordi
     uint32_t n=__atomic_fetch_add(&ws_fb_trace_count,1,__ATOMIC_RELAXED);
     if(n<40)IOLog("[ws-fb %u/40] pm stage=%u ord=%lu ret=0x%x\n",n+1,stage,ordinal,(unsigned)status);
 }
+// Display sleep (NativeLegacyDisplay::setAPIPowerState): the GOP panel has no power switch, so "off" is the backlight off
+// (pipa-backlight=4: BRT 0 and BL_EN off; the LCD bias stays as UEFI left it) and touch and pen silenced (PipaMacHidInput.cpp).
+// "On" lights the last brightness again. Buttons keep working and wake the display.
+extern int pipa_backlight_set_power(int on) __attribute__((weak_import));
+volatile uint32_t pipa_panel_dark, pipa_panel_offs, pipa_panel_ons;
+volatile int pipa_panel_bl_rc;
+void native_legacy_panel_power(unsigned long state) {
+    const bool off=state==0;
+    int rc=-100;
+    if(off){pipa_panel_dark=1;__asm__ volatile("dmb ish" ::: "memory");}
+    if(&pipa_backlight_set_power)rc=pipa_backlight_set_power(off?0:1);
+    if(!off){__asm__ volatile("dmb ish" ::: "memory");pipa_panel_dark=0;}
+    pipa_panel_bl_rc=rc;
+    if(off)pipa_panel_offs=pipa_panel_offs+1;else pipa_panel_ons=pipa_panel_ons+1;
+    IOLog("PipaPanel: display %s (state %lu) backlight rc=%d offs=%u ons=%u\n",off?"off":"on",state,rc,pipa_panel_offs,pipa_panel_ons);
+}
 __attribute__((noinline)) void native_legacy_swap_validation_checkpoint(bool,unsigned,const void *,const void *) {__asm__ volatile("" ::: "memory");}
 // Last rejected swap request, copied from the original request layout the validator reads (offsets
 // qualified in NativeLegacyDisplay::validateSwap). Observation only; nothing here changes the verdict.
@@ -199,17 +215,33 @@ static SwapEvent swapEvents[64];static uint32_t swapEventCount;
 // Frame pacing over the whole run: the gap between consecutive accepted swaps when under 200 ms (the UI moving; a longer gap is the
 // UI at rest), counted, summed and sorted into gaps of up to 17, 34, 50, 67, 100 and 200 ms (about 1, 2, 3, 4, 6 and 12 refreshes at
 // 60 Hz), and each swap's submit-to-retire time. The averages over a whole round mix motion with rest; these do not.
+static volatile uint64_t vsyncEvents[6];
+static uint64_t pacingNear24,pacingNear10;   // gaps of 39 to 44 ms (24 Hz) and of 90 to 110 ms (10 Hz)
 static uint64_t pacingLast,pacingFrames,pacingUs,pacingGaps[6],retireCount,retireUs,retireMax;
 // The longest moving gap since the last native_legacy_swap_pacing_sample, for one scripted step's animation (Gestures.c).
 static uint64_t pacingWorst;
+static uint64_t completedBeforeNext, completedCopyUs, afterCopyUs;
+// PipaProf.c, kern.pipa_lag: finger reports and frames on one clock.
+extern "C" void pipa_lag_note(unsigned kind,int x,int y) __attribute__((weak_import));
+extern "C" void pipa_touch_frame(void) __attribute__((weak_import));   // TouchProbe.cpp, kern.pipa_touch_align
 extern "C" void native_legacy_swap_stage(unsigned stage) {
     const uint64_t now=probeNowUs();
+    if(stage==0 && &pipa_touch_frame)pipa_touch_frame();
+    if(&pipa_lag_note)pipa_lag_note(4+stage,0,0);
     uint32_t total=swapEventCount;
     if(stage==0) {
-        if(pacingLast && now-pacingLast<200000) {
+        if(total && pacingLast && now-pacingLast<200000) {
             const uint64_t gap=now-pacingLast;
+            const SwapEvent &prior=swapEvents[(total-1)%64];
+            if(prior.done && prior.done>=prior.submitted && prior.done<=now) {
+                __atomic_fetch_add(&completedBeforeNext,1ULL,__ATOMIC_RELAXED);
+                __atomic_fetch_add(&completedCopyUs,prior.done-prior.submitted,__ATOMIC_RELAXED);
+                __atomic_fetch_add(&afterCopyUs,now-prior.done,__ATOMIC_RELAXED);
+            }
             pacingFrames++;pacingUs+=gap;
             pacingGaps[gap<=17000?0:gap<=34000?1:gap<=50000?2:gap<=67000?3:gap<=100000?4:5]++;
+            if(gap>=39000 && gap<=44000)pacingNear24++;
+            if(gap>=90000 && gap<=110000)pacingNear10++;
             if(gap>pacingWorst)pacingWorst=gap;
         }
         pacingLast=now;
@@ -239,11 +271,21 @@ extern "C" unsigned native_legacy_swap_pacing(char *out,unsigned cap) {
     if(!frames)return 0;
     const uint64_t tenths=us?frames*10000000/us:0;
     return snprintf(out,cap,"pacing moving %llu frames in %llu ms = %llu.%llu/s, gaps <=17 %llu <=34 %llu <=50 %llu <=67 %llu <=100 %llu <=200 %llu"
+        " | near 41.7 ms %llu near 100 ms %llu rate props %llu"
         " | submit-to-retire mean %llu ms max %llu ms",(unsigned long long)frames,(unsigned long long)(us/1000),(unsigned long long)(tenths/10),
         (unsigned long long)(tenths%10),(unsigned long long)pacingGaps[0],(unsigned long long)pacingGaps[1],(unsigned long long)pacingGaps[2],
         (unsigned long long)pacingGaps[3],(unsigned long long)pacingGaps[4],(unsigned long long)pacingGaps[5],
+        (unsigned long long)pacingNear24,(unsigned long long)pacingNear10,(unsigned long long)vsyncEvents[5],
         (unsigned long long)(retired?retireUs/retired/1000:0),(unsigned long long)(retireMax/1000));
 }
+extern "C" unsigned native_legacy_swap_copy_gaps(char *out,unsigned cap) {
+    const uint64_t matched=__atomic_load_n(&completedBeforeNext,__ATOMIC_RELAXED);
+    if(!matched)return 0;
+    return snprintf(out,cap,"copy gap pairs=%llu submit-to-copy-us=%llu copy-to-next-submit-us=%llu",
+        (unsigned long long)matched,(unsigned long long)__atomic_load_n(&completedCopyUs,__ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&afterCopyUs,__ATOMIC_RELAXED));
+}
+
 extern "C" unsigned native_legacy_swap_timeline(char *out,unsigned cap) {
     unsigned at=0;out[0]=0;
     uint32_t total=swapEventCount,first=total>40?total-40:0;
@@ -258,7 +300,7 @@ extern "C" unsigned native_legacy_swap_timeline(char *out,unsigned cap) {
 }
 // The display refresh tick (NativeLegacyDisplay, sheng-vsync): vsync messages sent, arms, idle stops, late ticks, starts, refresh
 // properties reported at that rate, and the rate (as UniXNU-sheng's LegacyDisplayProbe.cpp counts them).
-static volatile uint64_t vsyncEvents[6];
+// vsyncEvents: declared above, with the pacing counters.
 static volatile unsigned vsyncHz;
 void native_legacy_vsync_observed(unsigned event,unsigned hz) {
     if(event<6)vsyncEvents[event]=vsyncEvents[event]+1;
@@ -293,7 +335,24 @@ extern "C" unsigned native_legacy_vsync_brief(char *out,unsigned cap) {
     return snprintf(out,cap,"vs st=%llu rf=%llu re=%u wants=%u age=%llums",(unsigned long long)vsyncEvents[4],
         (unsigned long long)vsyncEvents[5],rearms,wants,(unsigned long long)age);
 }
+// Rotation study (2026-12-12): whole copies of the last accepted and the last rejected swap request (kRequestNext = 4040 bytes
+// in the 27.3 layout), read by kern.pipa_swapdump in PipaProf.c, so a rotated display's requests can be compared byte for byte
+// with an ordinary one. hdr: accepted, rejected, last reject reason, bytes copied, accepted at last reject.
+extern "C" {
+extern volatile uint32_t native_legacy_partial_rect[5];
+volatile uint32_t native_swapdump_hdr[8];
+uint8_t native_swapdump_acc[4096],native_swapdump_rej[4096];
+}
 void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const void *request,const void *surface) {
+    if(request) {
+        uint8_t *dst=accepted?native_swapdump_acc:native_swapdump_rej;
+        memcpy(dst,request,4040);
+        native_swapdump_hdr[3]=4040;
+        if(accepted)native_swapdump_hdr[0]=native_swapdump_hdr[0]+1;
+        else {native_swapdump_hdr[1]=native_swapdump_hdr[1]+1;native_swapdump_hdr[2]=reason;native_swapdump_hdr[4]=native_swapdump_hdr[0];}
+        native_swapdump_hdr[5]=native_legacy_partial_rect[0];native_swapdump_hdr[6]=(native_legacy_partial_rect[1]<<16)|(native_legacy_partial_rect[2]&0xffff);
+        native_swapdump_hdr[7]=(native_legacy_partial_rect[3]<<16)|(native_legacy_partial_rect[4]&0xffff);
+    }
     if(accepted)native_legacy_swap_stage(0);
     if(accepted)native_legacy_swap_accepted_count=native_legacy_swap_accepted_count+1;
     else {native_legacy_swap_rejected_count=native_legacy_swap_rejected_count+1;recordRejectedSwap(reason,request,surface);}
@@ -566,6 +625,7 @@ extern void native_hid_input_probe(void);
 extern void native_keystore_probe(void);
 extern void native_touch_probe(void);
 extern void native_buttons_probe(void);
+extern void pipa_platform_sleep_probe(void) __attribute__((weak_import));
 extern void native_gestures_probe(void);
 extern void native_battery_probe(void);
 extern void pipa_thermal_probe(void);
@@ -636,6 +696,7 @@ void native_legacy_display_late_probe(void) {
     native_hid_input_probe();
     native_touch_probe();
     native_buttons_probe();
+    if (pipa_platform_sleep_probe) pipa_platform_sleep_probe();
     native_gestures_probe();
     native_battery_probe();
     pipa_thermal_probe();
