@@ -33,6 +33,8 @@ extern "C" {
 #include <sys/errno.h>
 #include <sys/kpi_mbuf.h>
 #include <net/kpi_interface.h>
+// com.apple.kpi private export; not declared by every SDK's kpi_interface.h.
+extern "C" errno_t ifnet_set_link_quality(ifnet_t interface, int quality);
 #include "PipaWifiPcie.h"
 
 // Weak references to PipaWifiPcie TX/MAC helpers so PipaEthernet links even if PipaWifiPcie is absent.
@@ -367,6 +369,9 @@ void PipaEthernetController::updateWifiLink(bool up, UInt64 speedBps) {
     if (!fEnabled) return;
     UInt32 flags = up ? 0x3u : 0x1u;
     setLinkStatus(flags, fMedium, up ? (speedBps ? speedBps : 150000000ULL) : 0ULL, nullptr);
+    // apsd (push, and with it Apple Account sign-in) connects only once configd has a LinkQuality for the interface, and the
+    // family reports one for Ethernet media only. Good (IFNET_LQM_THRESH_GOOD) while associated, off otherwise; not graded by signal.
+    if (ifnet_t ifp = fIface ? fIface->getIfnet() : nullptr) (void)ifnet_set_link_quality(ifp, up ? 100 : 0);
 }
 
 void PipaEthernetController::updateMacProperty(const uint8_t mac[6]) {

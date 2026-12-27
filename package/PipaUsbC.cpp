@@ -205,6 +205,9 @@ struct UsbCState {
     SpmiBus spmi;
     IOLock *lock = nullptr;
     unsigned stageReq = 0;
+    // pipa-pd-phy=1 turns the USB-PD PHY on. Off by default: no policy engine answers Source_Capabilities, and a PD charger
+    // whose message is acknowledged but not answered hard-resets VBUS. With the PHY off it stays at 5 V.
+    unsigned pdPhy = 0;
     bool i2cReady = false;
     bool fsaReady = false;
     uint8_t fsaCurEnable = 0;
@@ -373,6 +376,7 @@ void updateRow() {
     native_usbc_stats[5] = static_cast<uint32_t>(gUsbC.muxMode);
     native_usbc_stats[6] = gUsbC.fsaCurEnable;
     native_usbc_stats[7] = gUsbC.pdEnReg;
+    native_usbc_stats[8] = gUsbC.port.advertised_sink_ma;   // for NativeBattery's pipa-icl
 
     snprintf(native_usbc_row, sizeof(native_usbc_row),
              "stg%u/%u err%d fsa=%02x en=%02x cc=%02x ori=%u role=%u mux=%u snk=%umA pd=%u",
@@ -468,7 +472,9 @@ void usbcThread(void *, wait_result_t) {
 
     // Stage 4: Enable PM8150B PD PHY + live role/orientation polling
     if (gUsbC.spmi.ready) {
-        (void)usbc_pdphy_enable(&io, gUsbC.port.data_role);
+        if (gUsbC.pdPhy) (void)usbc_pdphy_enable(&io, gUsbC.port.data_role);
+        else if (gUsbC.pdEnReg & USBC_PD_EN_CONTROL_ENABLE)
+            (void)gUsbC.spmi.write8(USBC_SPMI_PPID_PDPHY, USBC_PD_EN_CONTROL, 0);
         (void)gUsbC.spmi.read8(USBC_SPMI_PPID_PDPHY, USBC_PD_EN_CONTROL, &gUsbC.pdEnReg);
     }
     attachService();
@@ -482,7 +488,7 @@ void usbcThread(void *, wait_result_t) {
         if (gUsbC.port.misc_sts != lastMisc) {
             lastMisc = gUsbC.port.misc_sts;
             (void)syncFsa4480Locked();
-            if (gUsbC.spmi.ready) (void)usbc_pdphy_enable(&io, gUsbC.port.data_role);
+            if (gUsbC.spmi.ready && gUsbC.pdPhy) (void)usbc_pdphy_enable(&io, gUsbC.port.data_role);
         }
         int curVbus = gUsbC.port.vbus_present;
         updateRow();
@@ -537,6 +543,7 @@ extern "C" void pipa_usbc_probe(void) {
     started = 1;
 
     gUsbC.stageReq = stage;
+    (void)PE_parse_boot_argn("pipa-pd-phy", &gUsbC.pdPhy, sizeof(gUsbC.pdPhy));
     gUsbC.lock = IOLockAlloc();
     IOLog("PipaUsbC: starting stage=%u\n", stage);
 

@@ -511,32 +511,68 @@ void updateStatusRow(uint32_t portsc0, uint32_t portsc1, uint32_t usbDevCount) {
 
 // Provider nub exposing the SM8250 DWC3 xHCI register window (0x0a600000, 0x8000) and GIC SPI 133 (INTID 165).
 // Supplies direct GIC SPI interrupt hooks via ArmCpu so AppleUSBXHCI can register its primary IOFilterInterruptEventSource.
+// AppleUSBXHCI (26C5035r) requires 3 interrupters ("%d interrupters supported, %d are required") and registers one
+// interrupt source per interrupter. The SM8250 DWC3 has one GIC line (SPI 133); interrupters 1 and 2 carry transfer
+// completions (interrupt-IN key reports, bulk data), so with only source 0 supported those events waited until
+// interrupter 0 fired (pipa 2026-12-14: key reports delivered in a burst at unplug). Sources 1 and 2 are therefore
+// served from the shared line when their IMAN.IP is set, and from a 1 ms poll as a fallback in case the core does not
+// raise the line for them. Source 0 keeps the GIC mask; sources 1 and 2 are masked in software.
 class PipaUsbHostNub : public IOService {
     OSDeclareDefaultStructors(PipaUsbHostNub)
+public:
+    static constexpr int kSources = 3;
 private:
-    OSObject *fIrqTarget = nullptr;
-    IOInterruptAction fIrqHandler = nullptr;
-    void *fIrqRefCon = nullptr;
+    OSObject *fIrqTarget[kSources] = {};
+    IOInterruptAction fIrqHandler[kSources] = {};
+    void *fIrqRefCon[kSources] = {};
+    volatile bool fSrcEnabled[kSources] = {};
+    volatile uint32_t fSrcBusy[kSources] = {};
     bool fIrqAttached = false;
-    bool fFirstIrqLogged = false;
     volatile uint32_t fIrqCount = 0;
+    volatile uint32_t fSecCount[kSources] = {};
+
+    static uint32_t imanOffset(int source) {
+        static uint32_t rts = 0;
+        if (!rts) {
+            (void)cbRead32(&gCtx, USBH_WIN_XHCI, USBH_XHCI_RTSOFF, &rts);
+            rts &= ~0x1fu;
+        }
+        uint32_t off = rts + 0x20u + 0x20u * static_cast<uint32_t>(source);
+        return (rts && off + 4u <= USBH_XHCI_WINDOW_SIZE) ? off : 0u;
+    }
+
+    void dispatch(int source) {
+        IOInterruptAction fn = fIrqHandler[source];
+        if (!fn) return;
+        if (__atomic_exchange_n(&fSrcBusy[source], 1u, __ATOMIC_ACQUIRE)) return;
+        fn(fIrqTarget[source], fIrqRefCon[source], this, source);
+        __atomic_store_n(&fSrcBusy[source], 0u, __ATOMIC_RELEASE);
+    }
 
     static void dwc3SpiTrampoline(void *ctx) {
         PipaUsbHostNub *self = static_cast<PipaUsbHostNub *>(ctx);
         if (!self) return;
         self->fIrqCount = self->fIrqCount + 1u;
-        if (!self->fFirstIrqLogged) {
-            self->fFirstIrqLogged = true;
-            IOLog("PipaUsbHost: first DWC3 IRQ (INTID %u)\n", USBH_IRQ_DWC3_INTID);
-        }
-        IOInterruptAction fn = self->fIrqHandler;
-        if (fn) {
-            fn(self->fIrqTarget, self->fIrqRefCon, self, 0);
-        }
+        self->dispatch(0);
+        self->serviceSecondary(true);
     }
 public:
+    // Calls the handler of each enabled secondary interrupter whose IMAN.IP is set. fromIrq: already in primary context.
+    void serviceSecondary(bool fromIrq) {
+        for (int s = 1; s < kSources; ++s) {
+            if (!fIrqHandler[s] || !fSrcEnabled[s]) continue;
+            uint32_t off = imanOffset(s), iman = 0;
+            if (!off || cbRead32(&gCtx, USBH_WIN_XHCI, off, &iman) || !(iman & 1u)) continue;
+            fSecCount[s] = fSecCount[s] + 1u;
+            if (fromIrq) { dispatch(s); continue; }
+            boolean_t was = ml_set_interrupts_enabled(FALSE);
+            dispatch(s);
+            (void)ml_set_interrupts_enabled(was);
+        }
+    }
     void stop(IOService *provider) override;
     uint32_t irqCount() const { return fIrqCount; }
+    uint32_t secCount(int s) const { return (s > 0 && s < kSources) ? fSecCount[s] : 0u; }
     IOReturn getInterruptType(int source, int *interruptType) override;
     IOReturn registerInterrupt(int source, OSObject *target, IOInterruptAction handler, void *refCon = nullptr) override;
     IOReturn unregisterInterrupt(int source) override;
@@ -547,33 +583,36 @@ public:
 OSDefineMetaClassAndStructors(PipaUsbHostNub, IOService)
 
 void PipaUsbHostNub::stop(IOService *provider) {
-    (void)unregisterInterrupt(0);
+    for (int s = 0; s < kSources; ++s) (void)unregisterInterrupt(s);
     IOService::stop(provider);
 }
 
 IOReturn PipaUsbHostNub::getInterruptType(int source, int *interruptType) {
-    if (source != 0) return kIOReturnNoInterrupt;
+    if (source < 0 || source >= kSources) return kIOReturnNoInterrupt;
     if (!interruptType) return kIOReturnBadArgument;
     *interruptType = kIOInterruptTypeLevel;
     return kIOReturnSuccess;
 }
 
 IOReturn PipaUsbHostNub::registerInterrupt(int source, OSObject *target, IOInterruptAction handler, void *refCon) {
-    if (source != 0) return kIOReturnNoInterrupt;
+    if (source < 0 || source >= kSources) return kIOReturnNoInterrupt;
     if (!handler) return kIOReturnBadArgument;
     if (&armcpu_spi_attach == nullptr) return kIOReturnNotReady;
-    fIrqTarget = target;
-    fIrqRefCon = refCon;
+    fSrcEnabled[source] = false;
+    fIrqTarget[source] = target;
+    fIrqRefCon[source] = refCon;
     __asm__ volatile("dmb ish" ::: "memory");
-    fIrqHandler = handler;
+    fIrqHandler[source] = handler;
+    IOLog("PipaUsbHost: registerInterrupt(%d)\n", source);
+    if (source != 0) return kIOReturnSuccess;
     if (!fIrqAttached) {
         uint32_t readback = 0;
         uint64_t router = 0;
         IOReturn rc = armcpu_spi_attach(USBH_IRQ_DWC3_INTID, false, dwc3SpiTrampoline, this, &readback, &router);
         if (rc != kIOReturnSuccess && rc != kIOReturnExclusiveAccess) {
-            fIrqHandler = nullptr;
-            fIrqTarget = nullptr;
-            fIrqRefCon = nullptr;
+            fIrqHandler[0] = nullptr;
+            fIrqTarget[0] = nullptr;
+            fIrqRefCon[0] = nullptr;
             return rc;
         }
         fIrqAttached = true;
@@ -587,26 +626,31 @@ IOReturn PipaUsbHostNub::registerInterrupt(int source, OSObject *target, IOInter
 }
 
 IOReturn PipaUsbHostNub::unregisterInterrupt(int source) {
-    if (source != 0) return kIOReturnNoInterrupt;
-    if (fIrqAttached && &armcpu_spi_mask != nullptr) {
+    if (source < 0 || source >= kSources) return kIOReturnNoInterrupt;
+    fSrcEnabled[source] = false;
+    if (source == 0 && fIrqAttached && &armcpu_spi_mask != nullptr) {
         (void)armcpu_spi_mask(USBH_IRQ_DWC3_INTID, true);
     }
-    fIrqHandler = nullptr;
+    fIrqHandler[source] = nullptr;
     __asm__ volatile("dmb ish" ::: "memory");
-    fIrqTarget = nullptr;
-    fIrqRefCon = nullptr;
+    fIrqTarget[source] = nullptr;
+    fIrqRefCon[source] = nullptr;
     return kIOReturnSuccess;
 }
 
 IOReturn PipaUsbHostNub::enableInterrupt(int source) {
-    if (source != 0 || !fIrqAttached) return kIOReturnNoInterrupt;
-    IOReturn rc = (&armcpu_spi_mask != nullptr) ? armcpu_spi_mask(USBH_IRQ_DWC3_INTID, false) : kIOReturnNotReady;
-    IOLog("PipaUsbHost: enableInterrupt(0) -> 0x%x\n", static_cast<unsigned>(rc));
-    return rc;
+    if (source < 0 || source >= kSources) return kIOReturnNoInterrupt;
+    fSrcEnabled[source] = true;
+    if (source != 0) return kIOReturnSuccess;
+    if (!fIrqAttached) return kIOReturnNoInterrupt;
+    return (&armcpu_spi_mask != nullptr) ? armcpu_spi_mask(USBH_IRQ_DWC3_INTID, false) : kIOReturnNotReady;
 }
 
 IOReturn PipaUsbHostNub::disableInterrupt(int source) {
-    if (source != 0 || !fIrqAttached) return kIOReturnNoInterrupt;
+    if (source < 0 || source >= kSources) return kIOReturnNoInterrupt;
+    fSrcEnabled[source] = false;
+    if (source != 0) return kIOReturnSuccess;
+    if (!fIrqAttached) return kIOReturnNoInterrupt;
     return (&armcpu_spi_mask != nullptr) ? armcpu_spi_mask(USBH_IRQ_DWC3_INTID, true) : kIOReturnNotReady;
 }
 
@@ -643,6 +687,24 @@ OSDefineMetaClassAndStructors(PipaUsbXhci, AppleUSBXHCI)
 namespace {
 
 PipaUsbHostNub *gHostNub = nullptr;
+
+// Fallback service for AppleUSBXHCI interrupters 1 and 2 (see PipaUsbHostNub): every 1 ms, call the handler of an enabled
+// secondary interrupter whose IMAN.IP is set. Costs one or two MMIO reads per millisecond.
+void secondaryPollThread(void *, wait_result_t) {
+    for (;;) {
+        if (gHostNub) gHostNub->serviceSecondary(false);
+        IOSleep(1);
+    }
+}
+
+void startSecondaryPoll() {
+    static bool started = false;
+    if (started) return;
+    started = true;
+    thread_t th = nullptr;
+    if (kernel_thread_start(secondaryPollThread, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
+    else IOLog("PipaUsbHost: secondary interrupter poll thread failed\n");
+}
 #ifdef PIPA_USB_HAVE_APPLE_XHCI_ABI
 PipaUsbXhci *gHostXhci = nullptr;
 #endif
@@ -721,6 +783,7 @@ bool publishXhciHostNub() {
 
     if (ok) {
         gHostNub = nub;
+        startSecondaryPoll();
     } else if (nub) {
         nub->terminate(kIOServiceSynchronous);
         nub->release();
@@ -856,6 +919,7 @@ void usbHostThread(void *, wait_result_t) {
     // Periodic root-port, Type-C OTG VBUS hotplug, & IOUSBHostDevice telemetry loop:
     int otgActive = -1;  // force reconciliation against actual hardware CMD_OTG + OTG_CFG
     int lastOtgErr = 0;
+    int vbusOffStreak = 0;
     uint32_t lastLogPm = 0xffffffffu, lastLogCmd = 0xffffffffu, lastLogSts = 0xffffffffu;
     uint32_t lastLogP0 = 0xffffffffu, lastLogP1 = 0xffffffffu, lastLogDevs = 0xffffffffu;
     bool smmuFaultLogged = false;
@@ -890,6 +954,10 @@ void usbHostThread(void *, wait_result_t) {
                 int needOtg = (gCtx.vbusPolicy == 1)
                                   ? allowed
                                   : ((tc.role == USBH_ROLE_HOST && allowed) ? 1 : 0);
+                // Debounce: turn the 5 V boost off only after two detached readings in a row (500 ms apart). A single
+                // misread (pipa 2026-12-14: cc=04 src=28 for one poll) otherwise cut VBUS for ~0.5 s and re-enumerated the device.
+                if (needOtg) vbusOffStreak = 0;
+                else if (otgActive == 1 && ++vbusOffStreak < 2) needOtg = 1;
                 int hwOtgOn = usbh_otg_vbus_hw_on(otg, otgCfg);
                 if (needOtg != hwOtgOn || needOtg != otgActive) {
                     int vrc = usbh_set_otg_vbus(&io, needOtg);
@@ -950,8 +1018,9 @@ void usbHostThread(void *, wait_result_t) {
             lastLogP0 = portsc0;
             lastLogP1 = portsc1;
             lastLogDevs = devs;
-            IOLog("PipaUsbHost: pm=%u cmd=%04x sts=%04x p0=%08x p1=%08x irq=%u dev=%u\n",
-                  pmState, lastLogCmd, lastLogSts, portsc0, portsc1, irqs, devs);
+            IOLog("PipaUsbHost: pm=%u cmd=%04x sts=%04x p0=%08x p1=%08x irq=%u sec=%u/%u dev=%u\n",
+                  pmState, lastLogCmd, lastLogSts, portsc0, portsc1, irqs,
+                  gHostNub ? gHostNub->secCount(1) : 0u, gHostNub ? gHostNub->secCount(2) : 0u, devs);
         }
         updateStatusRow(portsc0, portsc1, devs);
         if (gCtx.stageReq < 4u) break;

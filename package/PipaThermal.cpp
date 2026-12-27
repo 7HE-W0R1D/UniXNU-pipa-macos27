@@ -6,9 +6,11 @@
 //                             2 = active thermal-capped EPSS frequency scaling across all 3 CPU domains
 //                                 (Silver 0x18591000, Gold 0x18592000, Prime 0x18593000) so the tablet cannot
 //                                 overheat stuck at top clocks after BootRamoops.c's `pipa-cpufreq=1`.
-//   pipa-thermal-perf=<0|1>   0 = Balanced 65/75/85/95 C curve (default, strictly opt-in);
-//                             1 = Turbo EPSS profile (full 3.19 GHz Prime / 2.42 GHz Gold < 75 C,
+//   pipa-thermal-perf=<0|1>   0 = Balanced 65/75/85/95 C curve;
+//                             1 = Turbo EPSS profile, the default here (full 3.19 GHz Prime / 2.42 GHz Gold < 75 C,
 //                                 smooth multi-step ramp 75..92 C, hard safety clamp >= 95 C).
+//                             Balanced dropped the big cores to 60 % within 0.3 s of a load and back, four times a second.
+//                             kern.pipa_thermal_perf changes it live.
 //   pipa-perf=<0|1>           0 = default; 1 = opt-in global perf preset (activates Turbo unless overridden).
 //
 // Hardware constants and pure policy live in ThermalBoard.h (host-tested by ThermalTests.c).
@@ -29,6 +31,8 @@ extern "C" {
 }
 
 extern "C" {
+extern int pipa_llcc_set(unsigned mask);  // GpuProbe.cpp, SysCache.h
+extern volatile int pipa_thermal_perf;   // PipaProf.c, kern.pipa_thermal_perf
 extern kmod_info_t g_kernel_kmod_info;
 uint64_t ml_io_map(uint64_t phys_addr, uint64_t size);
 void IOSleep(unsigned milliseconds);
@@ -223,6 +227,7 @@ void thermalThread(void *, wait_result_t) {
             if (gEpss[d]) domState[d] = gEpss[d][THM_EPSS_REG_DOMAIN_STATE / 4u];
         }
 
+        gProfile = pipa_thermal_perf ? THM_PROFILE_TURBO : THM_PROFILE_BALANCED;
         thm_governor_step_profile(&gGov, &snap, gLuts, domState, gProfile);
         applyEpssTargets(gGov);
 
@@ -274,15 +279,22 @@ extern "C" void pipa_thermal_probe(void) {
     if (started) return;
 
     unsigned modeArg = 1u;
-    unsigned perfArg = 0u;
+    unsigned perfArg = 1u;
     unsigned globalPerf = 0u;
     int hasMode = PE_parse_boot_argn("pipa-thermal", &modeArg, sizeof(modeArg)) != 0;
-    int hasPerf = PE_parse_boot_argn("pipa-thermal-perf", &perfArg, sizeof(perfArg)) != 0;
+    int hasPerf = 1;
+    (void)PE_parse_boot_argn("pipa-thermal-perf", &perfArg, sizeof(perfArg));
     PE_parse_boot_argn("pipa-perf", &globalPerf, sizeof(globalPerf));
 
     thm_resolve_boot_config(modeArg, hasMode, perfArg, hasPerf, globalPerf, &gMode, &gProfile);
+    pipa_thermal_perf = gProfile == THM_PROFILE_TURBO;
     if (gMode == 0u || gMode > 2u) return;
     started = 1;
+
+    // Linux activates these slices of the system cache when its driver starts; pipa-llcc=0 leaves them off (kern.pipa_llcc live).
+    unsigned slices = 7u;
+    (void)PE_parse_boot_argn("pipa-llcc", &slices, sizeof(slices));
+    if (slices & 7u) IOLog("PipaThermal: system cache slices %u: %d\n", slices & 7u, pipa_llcc_set(slices & 7u));
 
     IOLog("PipaThermal: probe mode %u profile %u (%s)\n",
           gMode, static_cast<unsigned>(gProfile),

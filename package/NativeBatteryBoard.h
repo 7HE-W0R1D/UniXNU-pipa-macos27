@@ -98,4 +98,65 @@ static inline int battery_charging(unsigned stage) {
 static inline uint16_t battery_u16(const uint8_t *bytes) {
     return (uint16_t)(bytes[0] | bytes[1] << 8);
 }
+
+// Raising the USB input current limit (pipa-icl=<mA>, off by default). PM8150B USBIN peripheral, as LineageOS smb5-lib.c
+// smblib_set_icl_current() does for a Type-C source above the USB default: the limit in 50 mA steps, then high-current mode
+// (SW_OVERRIDE_HC_MODE). The charger's own input regulation (AICL) stays on and still backs off from a source that sags.
+#define BAT_USBIN_OVERRIDE_CMD 0x42u
+#define BAT_USBIN_LOAD_CFG 0x65u
+#define BAT_USBIN_ICL_OPTIONS 0x66u
+#define BAT_USBIN_ICL_CFG 0x70u
+#define BAT_ICL_STEP_MA 50u
+#define BAT_ICL_MIN_MA 500u
+#define BAT_ICL_MAX_MA 3000u    // the stock limit (pipa.dts qcom,usb-icl-ua); at 5 V that is all a 3 A Type-C port gives
+#define BAT_ICL_WARM_MA 1500u   // the most above BAT_ICL_WARM_CENTI
+#define BAT_ICL_WARM_CENTI 4000
+
+// The register value to apply, or 0 to leave (or put back) the charger's own setting. Needs a source that advertises at least
+// the request over Type-C and a battery between 5 and 45 C.
+static inline unsigned battery_icl_code(unsigned request_ma, unsigned advertised_ma, int external, int temp_valid, int centi_c) {
+    if (request_ma < BAT_ICL_MIN_MA || request_ma > BAT_ICL_MAX_MA) return 0;
+    if (!external || advertised_ma < request_ma) return 0;
+    if (!temp_valid || centi_c < 500 || centi_c > 4500) return 0;
+    if (centi_c > BAT_ICL_WARM_CENTI && request_ma > BAT_ICL_WARM_MA) request_ma = BAT_ICL_WARM_MA;
+    return request_ma / BAT_ICL_STEP_MA;
+}
+
+// One step from the limit in force towards the target: at most 500 mA up per battery poll (10 s), so a source that cannot carry
+// a step is seen (USB power gone, so the original limit comes back) before the next one. Never above the target.
+#define BAT_ICL_RAMP_CODE (500u / BAT_ICL_STEP_MA)
+static inline unsigned battery_icl_step(unsigned now_code, unsigned target_code) {
+    return target_code > now_code + BAT_ICL_RAMP_CODE ? now_code + BAT_ICL_RAMP_CODE : target_code;
+}
+
+// What to do at a poll with a raised limit (or one that could be raised). The gauge often refuses a temperature for tens of
+// seconds (perf23, perf26), which is no danger by itself: the last good temperature stands for BAT_ICL_BLIND_POLLS, then the
+// original limit comes back until a reading returns. Only the source disappearing counts as a drop, and even that pauses the
+// limit instead of ending it: BAT_ICL_DROPS drops without BAT_ICL_CALM_POLLS quiet polls in between wait out the same time.
+#define BAT_ICL_BLIND_POLLS 6u      // 60 s
+#define BAT_ICL_CALM_POLLS 60u      // 10 min
+#define BAT_ICL_DROPS 5u
+struct battery_icl_state { unsigned blind, drops, calm, pause; int centi, known; };
+
+// 1 = use *centi as the temperature; 0 = no temperature to rely on.
+static inline int battery_icl_temp(struct battery_icl_state *s, int valid, int *centi) {
+    if (valid) { s->blind = 0; s->known = 1; s->centi = *centi; return 1; }
+    if (!s->known || s->blind >= BAT_ICL_BLIND_POLLS) { s->known = 0; return 0; }
+    ++s->blind;
+    *centi = s->centi;
+    return 1;
+}
+
+// Once per poll; dropped = the source went away while the limit was raised. 1 = the limit may be raised.
+static inline int battery_icl_allowed(struct battery_icl_state *s, int dropped) {
+    if (dropped) {
+        s->calm = 0;
+        if (++s->drops >= BAT_ICL_DROPS) { s->drops = 0; s->pause = BAT_ICL_CALM_POLLS; }
+    } else if (++s->calm >= BAT_ICL_CALM_POLLS) {
+        s->calm = 0;
+        s->drops = 0;
+    }
+    if (s->pause) { --s->pause; return 0; }
+    return 1;
+}
 #endif

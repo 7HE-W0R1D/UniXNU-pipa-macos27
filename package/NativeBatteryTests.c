@@ -56,6 +56,51 @@ int main(void) {
     // The gauge's copies are little-endian register pairs.
     const uint8_t sample[2] = {0x74, 0xFF};
     CHECK(battery_u16(sample) == 0xFF74);
+    // Input limit: off unless asked, never above the cap or the source's offer, only at a normal temperature.
+    CHECK(battery_icl_code(0, 3000, 1, 1, 2700) == 0);
+    CHECK(battery_icl_code(900, 3000, 1, 1, 2700) == 18);
+    CHECK(battery_icl_code(1500, 1500, 1, 1, 2700) == 30);
+    CHECK(battery_icl_code(3000, 3000, 1, 1, 2700) == 60);
+    CHECK(battery_icl_code(3050, 5000, 1, 1, 2700) == 0);
+    CHECK(battery_icl_code(3000, 3000, 1, 1, 4001) == 30);
+    CHECK(battery_icl_code(2500, 3000, 1, 1, 4000) == 50);
+    CHECK(battery_icl_code(2500, 3000, 1, 1, 4001) == 30);
+    CHECK(battery_icl_code(900, 3000, 1, 1, 4001) == 18);
+    CHECK(battery_icl_code(2500, 1500, 1, 1, 2700) == 0);
+    CHECK(battery_icl_code(2500, 3000, 1, 1, 4501) == 0);
+    CHECK(battery_icl_step(50, 30) == 30);
+    CHECK(battery_icl_code(450, 3000, 1, 1, 2700) == 0);
+    CHECK(battery_icl_code(900, 500, 1, 1, 2700) == 0);
+    CHECK(battery_icl_code(900, 0, 1, 1, 2700) == 0);
+    CHECK(battery_icl_code(900, 3000, 0, 1, 2700) == 0);
+    CHECK(battery_icl_code(900, 3000, 1, 0, 2700) == 0);
+    CHECK(battery_icl_code(900, 3000, 1, 1, 4501) == 0);
+    CHECK(battery_icl_code(900, 3000, 1, 1, 499) == 0);
+    CHECK(battery_icl_step(10, 30) == 20);
+    CHECK(battery_icl_step(20, 30) == 30);
+    CHECK(battery_icl_step(30, 30) == 30);
+    CHECK(battery_icl_step(10, 18) == 18);
+    CHECK(battery_icl_step(2, 30) == 12);
+    {
+        struct battery_icl_state st = {0};
+        int t = 1;
+        CHECK(!battery_icl_temp(&st, 0, &t));                       // never measured: nothing to rely on
+        t = 3100; CHECK(battery_icl_temp(&st, 1, &t) && t == 3100);
+        for (unsigned i = 0; i < BAT_ICL_BLIND_POLLS; ++i) { t = 0; CHECK(battery_icl_temp(&st, 0, &t) && t == 3100); }
+        CHECK(!battery_icl_temp(&st, 0, &t));
+        CHECK(!battery_icl_temp(&st, 0, &t));
+        t = 4600; CHECK(battery_icl_temp(&st, 1, &t) && t == 4600);  // a returning reading counts at once
+
+        for (unsigned i = 0; i < BAT_ICL_DROPS - 1; ++i) CHECK(battery_icl_allowed(&st, 1));
+        CHECK(!battery_icl_allowed(&st, 1));                        // the fifth drop pauses
+        for (unsigned i = 0; i < BAT_ICL_CALM_POLLS - 1; ++i) CHECK(!battery_icl_allowed(&st, 0));
+        CHECK(battery_icl_allowed(&st, 0));                         // and it ends by itself
+        struct battery_icl_state calm = {0};
+        for (unsigned k = 0; k < 20; ++k) {                         // unplugging now and then never pauses
+            CHECK(battery_icl_allowed(&calm, 1));
+            for (unsigned i = 0; i < BAT_ICL_CALM_POLLS; ++i) CHECK(battery_icl_allowed(&calm, 0));
+        }
+    }
     puts("PASS: pipa battery (SOC, voltage, current, temperature, charge stage)");
     return 0;
 }

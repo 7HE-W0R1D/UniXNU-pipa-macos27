@@ -42,6 +42,21 @@ uint32_t native_aks_lock_state(void) {
     }
     return (uint32_t)cached;
 }
+// The identity behind the software keys: /chosen/unique-chip-id, the same in every image built with one seed. 0 = none, and every
+// wrap is then refused. This is no hardware secret.
+size_t native_aks_device_id(uint8_t *out, size_t capacity) {
+    IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+    if (!chosen) return 0;
+    size_t size = 0;
+    uint64_t chip = 0;
+    OSData *data = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
+    if (data && data->getLength() == sizeof(chip) && capacity >= sizeof(chip)) {
+        memcpy(&chip, data->getBytesNoCopy(), sizeof(chip));
+        if (chip) { memcpy(out, &chip, sizeof(chip)); size = sizeof(chip); }
+    }
+    chosen->release();
+    return size;
+}
 static void aks_publish(void) {
     // Slot 0: counters; slot 1: selector:count tokens ('e' = the last answer was an error). Slots 2-3 belong to the Data store.
     char row[48];
@@ -73,10 +88,16 @@ void native_aks_call(uint32_t selector, int32_t result) {
     if (selector < 96) { aks_count[selector] = aks_count[selector] + 1; aks_rc[selector] = result; }
     aks_publish();
 }
+// Board hooks the service declares weak_import; the static link needs them. -1: the service's own macOS defaults.
+int native_aks_per_user_not_found(void) { return -1; }
+int native_aks_soft_screen_lock(void) { return -1; }
+void native_aks_call_detail(uint32_t, uint32_t, uint64_t, int32_t) {}
 static void native_keyevents_probe(void) {
     unsigned enabled = 0, original = 0;
-    if (!PE_parse_boot_argn("offline-key-events", &enabled, sizeof(enabled)) || enabled != 1 ||
-        native_keyevents_stage) return;
+    // sheng-aks=1 alone starts it: the argument line is full, and without the service macOS reads "never unlocked since boot"
+    // (widgets stay empty, no keychain item can be stored). offline-key-events=0 keeps it out.
+    if (!PE_parse_boot_argn("offline-key-events", &enabled, sizeof(enabled))) enabled = native_aks_state_enabled();
+    if (enabled != 1 || native_keyevents_stage) return;
     native_keyevents_stage = 1;
     PE_parse_boot_argn("offline-keystore", &original, sizeof(original));
     native_keyevents_status = kIOReturnNotPermitted;
@@ -111,6 +132,7 @@ static void native_keyevents_probe(void) {
         native_keyevents_status = kIOReturnError;
         return;
     }
+    IOLog("KeyStoreProbe: AppleKeyStore state service started\n");
     native_keyevents_service = (uintptr_t)service;
     native_keyevents_status = kIOReturnSuccess;
     native_keyevents_stage = 3;

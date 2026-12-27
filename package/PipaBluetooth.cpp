@@ -972,6 +972,7 @@ int ttyPower(void *, bool on) {
 // In-band sleep (BluetoothBoard.h): answer the controller's wake bytes, wake it before our first packet, and never tell it that we sleep,
 // so it stays awake for what we send. [0] its wakes, [1] its sleeps, [2] its answers, [3] our wakes without an answer
 volatile uint32_t gTtyIbs[4];
+volatile uint32_t gTtySleepNow;   // pipa_bt_sleep(): send the sleep byte once, between packets
 void btTtyThread(void *, int) {
     static uint8_t rx[512], tx[512];
     static bt_h4_walk rxWalk, txWalk;
@@ -1005,6 +1006,15 @@ void btTtyThread(void *, int) {
             IOLockUnlock(gBt.lock);
             answerWake = false;
             moved = true;
+        }
+        if (bt_h4_between(&txWalk) && __atomic_exchange_n(&gTtySleepNow, 0u, __ATOMIC_ACQ_REL)) {
+            const uint8_t sleepByte = BT_IBS_SLEEP_IND;
+            IOLockLock(gBt.lock);
+            (void)uartWriteLocked(&sleepByte, 1u);
+            IOLockUnlock(gBt.lock);
+            hostAwake = false;
+            askedWake = false;
+            wakeTries = 0;
         }
         if (!hostAwake && qbt_transport_tx_pending()) {
             uint64_t ns = 0;
@@ -1058,6 +1068,17 @@ void btTtyThread(void *, int) {
         thread_block(THREAD_CONTINUE_NULL);
     }
 }
+
+}  // namespace
+// PipaPlatformSleep.cpp, thread context: nothing to do on waking, the next packet wakes the controller.
+extern "C" int pipa_bt_sleep(void) {
+    if (!gBt.controllerReady) return -1;
+    __atomic_store_n(&gTtySleepNow, 1u, __ATOMIC_RELEASE);
+    ttyWake(nullptr);
+    for (unsigned i = 0; i < 50 && __atomic_load_n(&gTtySleepNow, __ATOMIC_ACQUIRE); ++i) IOSleep(10);
+    return __atomic_load_n(&gTtySleepNow, __ATOMIC_ACQUIRE) ? -2 : 0;
+}
+namespace {
 
 void btBringupThread(void *arg, int waitResult) {
     (void)arg;

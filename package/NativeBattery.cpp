@@ -61,8 +61,18 @@ struct battery_sample {
 static battery_sample gSample;
 static unsigned gMode = 1;
 static unsigned gFailures;
+static unsigned gCutoffMv = 3300, gLowSamples;
+#define BAT_LOW_SAMPLES 3u
+
+static unsigned gIclMa;               // pipa-icl=<mA> (3000 when absent): 0 = only read the charger
+static volatile uint32_t *gUsbInCh;   // the USBIN write channel, mapped only with pipa-icl
+extern "C" volatile uint32_t native_usbc_stats[16] __attribute__((weak_import));
 
 char native_battery_row[120];
+char native_charger_row[176];
+// Low-battery cutoff: set to the voltage (mV) once it stayed below gCutoffMv for BAT_LOW_SAMPLES polls; BootRamoops.c then restarts
+// into fastboot. macOS does not stop at 0 %: perf14 (2026-12-10) ran the cell down to 2507 mV. pipa-battery-cutoff=<mV>, 0 = off.
+volatile unsigned native_battery_low_mv;
 volatile unsigned native_battery_changes;
 volatile int native_battery_error;
 volatile unsigned native_battery_published;
@@ -70,7 +80,7 @@ volatile unsigned native_battery_match;
 
 static volatile uint32_t *gCore, *gCnfg;
 static uint32_t gApids;
-static volatile uint32_t *gFgSoc, *gFgInfo, *gFgMemIf, *gChgr, *gBatIf, *gUsbIn, *gMisc, *gFgMemIfCh;
+static volatile uint32_t *gFgSoc, *gFgInfo, *gFgMemIf, *gChgr, *gBatIf, *gUsbIn, *gMisc, *gFgMemIfCh, *gDcdc;
 
 static volatile uint32_t *page_of(uint64_t phys) {
     uint64_t page = ml_io_map(phys & ~0xFFFull, 0x1000);
@@ -143,9 +153,29 @@ static int iacs_ready(volatile uint32_t *memif) {
 
 // fg_interleaved_mem_read: claim the gauge's memory interface, read one non-burst word, release it on every path. The
 // request bit reads one while the gauge algorithm holds the interface, so a busy gauge fails here instead of waiting.
+// gMemClaimed: a release that failed left our own claim (0xa0) in the register, and every later read then saw a busy gauge
+// (perf23, perf26). It is put right before the next read; a claim that is not ours is never touched.
+static bool gMemClaimed;
+static bool mem_release(void) {
+    uint8_t cfg = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        if (!read8(gFgMemIf, BAT_FG_MEM_INTF_CFG, &cfg)) {
+            if (!(cfg & (BAT_FG_MEM_GNT | BAT_FG_MEM_IACS_SLCT))) return true;
+            write8(gFgMemIfCh, BAT_FG_MEM_INTF_CFG, (uint8_t)(cfg & ~(BAT_FG_MEM_GNT | BAT_FG_MEM_IACS_SLCT)));
+        }
+        IOSleep(2);
+    }
+    return !read8(gFgMemIf, BAT_FG_MEM_INTF_CFG, &cfg) && !(cfg & (BAT_FG_MEM_GNT | BAT_FG_MEM_IACS_SLCT));
+}
+
 static int fg_sram_read16(uint16_t word, uint16_t *value, unsigned *step) {
     uint8_t cfg = 0;
     *step = 1;
+    if (gMemClaimed) {
+        if (!mem_release()) return -1;
+        gMemClaimed = false;
+        IOLog("NativeBattery: released a gauge memory claim left by an earlier read\n");
+    }
     if (read8(gFgMemIf, BAT_FG_MEM_INTF_CFG, &cfg)) return -1;
     for (unsigned i = 0; i < BAT_IMA_TRIES && (cfg & BAT_FG_MEM_GNT); ++i) {
         IOSleep(4);
@@ -167,10 +197,7 @@ static int fg_sram_read16(uint16_t word, uint16_t *value, unsigned *step) {
     uint8_t bytes[2] = {0, 0};
     if (!rc) rc = read8(gFgMemIf, BAT_FG_SRAM_RD_DATA0, &bytes[0]);
     if (!rc) rc = read8(gFgMemIf, BAT_FG_SRAM_RD_DATA0 + 1, &bytes[1]);
-    uint8_t release = 0;
-    if (!read8(gFgMemIf, BAT_FG_MEM_INTF_CFG, &release)) {
-        write8(gFgMemIfCh, BAT_FG_MEM_INTF_CFG, (uint8_t)(release & ~(BAT_FG_MEM_GNT | BAT_FG_MEM_IACS_SLCT)));
-    }
+    gMemClaimed = !mem_release();
     if (!rc) *value = battery_u16(bytes);
     return rc;
 }
@@ -219,6 +246,8 @@ static int sample_temp(battery_sample *s) {
     return 0;
 }
 
+static void sample_charger(void);
+static void apply_icl(const battery_sample &sample, bool failed_sample);
 static int sample_now(battery_sample *s) {
     uint8_t soc[2] = {0, 0}, stage = 0, enable = 0, usbin = 0, batif = 0, wd = 0;
     uint16_t vbat = 0, vbat_cp = 0, ibat = 0, ibat_cp = 0;
@@ -455,6 +484,9 @@ static void battery_thread(void *argument, int result) {
                            sample.temp_error != gSample.temp_error || sample.temp_step != gSample.temp_step;
             first = false;
             gSample = sample;
+            gLowSamples = gCutoffMv && sample.present && sample.voltage_mv > 2000 && (unsigned)sample.voltage_mv < gCutoffMv
+                ? gLowSamples + 1 : 0;
+            if (gLowSamples >= BAT_LOW_SAMPLES) native_battery_low_mv = (unsigned)sample.voltage_mv;
             gFailures = 0;
             native_battery_error = 0;
             log_temp_failure(sample);
@@ -478,9 +510,96 @@ static void battery_thread(void *argument, int result) {
                 if (changed) native_battery_changes = native_battery_changes + 1;
             }
         }
+        if (gIclMa) apply_icl(native_battery_error ? battery_sample{} : sample, native_battery_error != 0);   // a failed sample puts the limit back
+        sample_charger();
+        if (gBattery) gBattery->setProperty("PipaCharger", native_charger_row);
         IOSleep(BAT_POLL_MS);
         seconds += BAT_POLL_MS / 1000;
     }
+}
+
+// What limits the charger, read only (LineageOS smb5-reg.h, qpnp-smb5.c smb5_pm8150b_params: 50 mA per step). icl = the DCDC's
+// maximum / effective / AICL-settled input limit; apsd = the detected source type; opt, cfg, ovr = the USBIN limit settings.
+static void sample_charger(void) {
+    struct {volatile uint32_t *page; uint8_t reg;} from[] = {
+        {gDcdc, 0x06}, {gDcdc, 0x07}, {gDcdc, 0x08}, {gDcdc, 0x0A}, {gDcdc, 0x0B}, {gUsbIn, 0x07}, {gUsbIn, 0x08},
+        {gUsbIn, 0x66}, {gUsbIn, 0x70}, {gUsbIn, 0x42}, {gUsbIn, 0x40}, {gUsbIn, 0x10}, {gChgr, 0x61}, {gChgr, 0x07}, {gMisc, 0x51},
+    };
+    uint8_t v[sizeof from / sizeof from[0]] = {};
+    for (unsigned i = 0; i < sizeof from / sizeof from[0]; ++i) {
+        if (read8(from[i].page, from[i].reg, &v[i])) {
+            snprintf(native_charger_row, sizeof native_charger_row, "read %u failed", i);
+            return;
+        }
+    }
+    snprintf(native_charger_row, sizeof native_charger_row,
+             "icl=%u/%u/%umA aicl=%02x path=%02x apsd=%02x/%02x opt=%02x cfg=%umA ovr=%02x susp=%02x usbin=%02x fcc=%umA st2=%02x wd51=%02x",
+             v[0] * 50u, v[1] * 50u, v[2] * 50u, v[3], v[4], v[5], v[6], v[7], v[8] * 50u, v[9], v[10], v[11], v[12] * 50u, v[13], v[14]);
+}
+
+static int update_usbin(uint8_t reg, uint8_t mask, uint8_t value) {
+    uint8_t now = 0;
+    if (read8(gUsbIn, reg, &now)) return 1;
+    const uint8_t want = (uint8_t)((now & ~mask) | (value & mask));
+    if (want != now && write8(gUsbInCh, reg, want)) return 2;
+    if (read8(gUsbIn, reg, &now)) return 3;
+    return (now & mask) == (value & mask) ? 0 : 4;
+}
+
+// Test sleeps only (kern.pipa_sleep_off 0x100): USBIN_CMD_IL's suspend bit, so the battery supplies the system with the cable in.
+extern "C" int pipa_sleep_input(int off) {
+    if (!gUsbIn || !gUsbInCh) return -1;
+    return update_usbin(0x40, 0x01, off ? 0x01 : 0x00);
+}
+
+// pipa-icl: every 10 s, raise the input limit while battery_icl_code() allows it, and put the original bytes back once it does not
+// (unplugged, temperature out of range or unknown for a minute) or a write does not read back. A source that offers less than the
+// request gets what it offers. Nothing is written without the argument.
+static void apply_icl(const battery_sample &sample, bool failed_sample) {
+    static const uint8_t regs[4] = {BAT_USBIN_ICL_CFG, BAT_USBIN_ICL_OPTIONS, BAT_USBIN_OVERRIDE_CMD, BAT_USBIN_LOAD_CFG};
+    static const uint8_t masks[4] = {0xFF, 0x01, 0x01, 0x10};
+    static uint8_t original[4];
+    static bool applied, failed, external, noted;
+    static unsigned step;   // the limit in force, 50 mA units
+    static battery_icl_state state;
+    if (failed || !gUsbInCh) return;
+    if (!failed_sample) external = sample.external;   // a poll the gauge refused says nothing about the source
+    const unsigned offer = &native_usbc_stats ? native_usbc_stats[8] : 0;
+    const unsigned request = offer < gIclMa ? offer : gIclMa;
+    int centi = sample.temp_centi_c;
+    const int known = battery_icl_temp(&state, !failed_sample && sample.temp_valid, &centi);
+    const int allowed = battery_icl_allowed(&state, applied && (!external || request < BAT_ICL_MIN_MA));
+    const unsigned code = allowed ? battery_icl_code(request, offer, external, known, centi) : 0;
+    if (!code && !applied) return;
+    if (code && !applied) {
+        for (unsigned i = 0; i < 4; ++i)
+            if (read8(gUsbIn, regs[i], &original[i])) return;
+        if (original[0] >= code) {
+            if (!noted) IOLog("NativeBattery: input limit already %u mA, pipa-icl leaves it\n", original[0] * BAT_ICL_STEP_MA);
+            noted = true;
+            return;
+        }
+        step = original[0];
+    }
+    const unsigned before = step;
+    if (code) step = battery_icl_step(step, code);
+    const uint8_t raised[4] = {(uint8_t)step, 0x01, 0x00, 0x10};
+    int rc = 0;
+    if (code) {
+        applied = true;
+        for (unsigned i = 0; i < 4 && !rc; ++i) rc = update_usbin(regs[i], masks[i], raised[i]);
+        if (!rc) {
+            if (step != before) IOLog("NativeBattery: input limit %u -> %u mA (source offers %u mA)\n", before * BAT_ICL_STEP_MA, step * BAT_ICL_STEP_MA, offer);
+            return;
+        }
+    }
+    static unsigned writeFailures;
+    if (rc && ++writeFailures >= 5) failed = true;   // the charger keeps refusing the setting: leave it alone
+    int back = 0;
+    for (unsigned i = 4; i-- > 0;) back |= update_usbin(regs[i], masks[i], original[i]);
+    applied = back != 0;   // not restored yet: try again at the next poll
+    IOLog("NativeBattery: input limit put back (write %d, restore %d, offer %u mA, ext %d, temp %d/%d, sample %d, pause %u)\n", rc, back, offer,
+          external, known, centi, failed_sample, state.pause);
 }
 
 static int map_hardware(void) {
@@ -493,13 +612,18 @@ static int map_hardware(void) {
     static const struct {uint32_t ppid; volatile uint32_t **observer;} map[] = {
         {BAT_PPID_FG_SOC, &gFgSoc}, {BAT_PPID_FG_INFO, &gFgInfo}, {BAT_PPID_FG_MEMIF, &gFgMemIf},
         {BAT_PPID_SMB_CHGR, &gChgr}, {BAT_PPID_SMB_BATIF, &gBatIf}, {BAT_PPID_SMB_USBIN, &gUsbIn},
-        {BAT_PPID_SMB_MISC, &gMisc},
+        {BAT_PPID_SMB_MISC, &gMisc}, {BAT_PPID_SMB_DCDC, &gDcdc},
     };
     for (unsigned i = 0; i < sizeof map / sizeof map[0]; ++i) {
         uint32_t apid = 0;
         if (apid_of(map[i].ppid, &apid)) return -4;
         *map[i].observer = page_of(SPMI_OBSRVR + SPMI_OBS_APID_STRIDE * apid);
         if (!*map[i].observer) return -5;
+    }
+    if (gIclMa) {
+        uint32_t apid = 0;
+        if (!apid_of(BAT_PPID_SMB_USBIN, &apid)) gUsbInCh = page_of(SPMI_CHNLS + SPMI_CHNL_APID_STRIDE * apid);
+        if (gUsbInCh) (void)update_usbin(0x40, 0x01, 0x00);   // a test sleep that never woke may have left the input off
     }
     if (gMode == 1) {
         uint32_t apid = 0;
@@ -517,6 +641,13 @@ extern "C" void native_battery_probe(void) {
     unsigned mode = 1;
     if (PE_parse_boot_argn("pipa-battery", &mode, sizeof mode)) gMode = mode;
     if (!gMode || gMode > 2) return;
+    unsigned cutoff = 0;
+    if (PE_parse_boot_argn("pipa-battery-cutoff", &cutoff, sizeof cutoff) && (!cutoff || (cutoff >= 3000 && cutoff <= 3800)))
+        gCutoffMv = cutoff;
+    // 3000 mA unless the boot line says otherwise (approved 2026-12-10; pipa-icl=0 only reads the charger again).
+    unsigned icl = 3000;
+    if (PE_parse_boot_argn("pipa-icl", &icl, sizeof icl) && !icl) gIclMa = 0;
+    else if (icl >= BAT_ICL_MIN_MA && icl <= BAT_ICL_MAX_MA) gIclMa = icl;
     started = 1;
     IOLog("NativeBattery: probe mode %u\n", gMode);
     int rc = map_hardware();
