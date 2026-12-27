@@ -14,7 +14,7 @@
 #     - Tier 2: trap-once dynamic in-place code patcher (sw-pac-rewrite=1)
 #     - Tier 3: EL0+EL1 trap emulator + non-PAC XNU 12377 kernel guards (sw-pac=canonical|qarma)
 #   Hardware timebase stays 19.2 MHz in DTS/ADT and scales by exact 5/4 via timebase-hz=24000000.
-#   Note: arm64e (iPadOS 26/27 & macOS 27) hardware execution on SM8250 remains UNVERIFIED on tablet.
+#   macOS 27.3 runs this way on a tablet; iPadOS 26/27 are checked on a computer only.
 
 schema_version = 2
 

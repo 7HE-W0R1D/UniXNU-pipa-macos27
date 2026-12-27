@@ -7,28 +7,26 @@ Multi-OS **UniXNU** device repository (Format 2) for the **Xiaomi Pad 6 (`pipa`,
 | `ipados-17.7.11-21H461` (default) | `--os 17` | `arm64`, `xnu-10063.141.1` | `configs/pipa_defconfig` | 951 / 1000 B | Upstream baseline hardware-proven on `pipa`; new drivers host-verified only |
 | `ipados-26.5.2-23F84` (`iPad17,3`) | `--os 26` | `arm64e`, `xnu-12377.121.6`, `HAS_SW_PAC` | `configs/pipa_ipados26_defconfig` | 772 / 1000 B | Host/static-verified only (untested on hardware) |
 | `ipados-27.0.1-24A446` (`iPad17,3`) | `--os 27` | `arm64e`, `xnu-12377.121.6`, `HAS_SW_PAC` | `configs/pipa_ipados27_defconfig` | 892 / 1000 B | Host/static-verified only (untested on hardware) |
-| `macos-27.3-26C5035r` (`Mac17,11`) | `--os macos-27` | `arm64e`, `xnu-12377.121.6`, `HAS_SW_PAC` | `configs/pipa_macos_defconfig` | 947 / 1000 B | Host/static-verified only (untested on hardware) |
+| `macos-27.3-26C5035r` (`Mac17,11`) | `--os macos-27` | `arm64e`, `xnu-12377.121.6`, `HAS_SW_PAC` | `configs/pipa_macos_defconfig` | 947 / 1000 B | In daily use on our tablet |
 
-> **Honest Build-Tested vs Hardware-Untested Status**
-> - **Proven on hardware (upstream `xVanTuring/UniXNU-pipa`, iPadOS 17.7.11):** Mu-Silicium `uefi-pipa` menu, 8-core SMP (4× Cortex-A55 E-cluster + 4× Cortex-A77 P-cluster), UFS 3.1 root, Adreno 650 GPU + Metal/Turnip, Novatek NT36532 touch, PM8150 side buttons, ramoops log capture.
-> - **Verified statically / by host unit tests in this repository (NOT yet hardware-booted on tablet):**
->   - Format 2 SoC/board/component/archive/patch/payload resolution across all 4 OS profiles (`ipados-17.7.11-21H461`, `ipados-26.5.2-23F84`, `ipados-27.0.1-24A446`, `macos-27.3-26C5035r`)
->   - `uefi-pipa` preflight (`scripts/check-pipa.py`: 42 descriptors, 97/97 vendor inputs, splash region in `Display Reserved`, 18/18 integrated drivers wired, 3-tier SW-PAC stack, XNU 12377 patches, rootfs pipeline, multi-boot toolkit, and GitHub Actions CI workflow present)
->   - Standalone ADT generation (`scripts/make-pipa-adt.py`) for `--ipad-identity`, `--ipad27-identity`, and `--macos-identity` (all 8 CPUs at real SM8250 19.2 MHz hardware timebase)
->   - 3-tier **Software PAC + ARMv8.3/v8.4+ Compatibility Layer** (`HAS_SW_PAC`) for ARMv8.2-A SM8250:
->     - Tier 1 offline static ARM64e Mach-O / fileset / `dyld_shared_cache_arm64e` (incl. `.01`/`.02`/`.symbols` subcaches) rewriter (`scripts/rewrite-arm64e-pac.py`, 14/14 Python tests PASS) + one-command rootfs pipeline (`scripts/prepare-arm64e-rootfs.py`, 3/3 Python tests PASS)
->     - Tier 2 trap-once dynamic in-place code patcher (`PipaSwPacPatcher` — PAC/AUT/XPAC/BRAA/BLRAA/RETAA/LDRAA + `FEAT_LRCPC` `LDAPR*` + `MSR DIT/SSBS #imm`, `SwPacPatcherTests.c` PASS)
->     - Tier 3 EL0+EL1 trap emulator (`PipaSwPac` — PAC/QARMA-64 + `FJCVTZS` + `FEAT_LRCPC` + pure-integer `FEAT_FCMA` `FCADD`/`FCMLA` + `FEAT_FlagM` `CFINV`/`RMIF`/`SETF8`/`SETF16` + `DIT`/`SSBS`, `SwPacTests.c` PASS) + `patches/xnu-12377/{series,01..03}` (`git apply --stat` clean)
->   - All integrated SM8250 peripheral drivers (**100% DTS hardware coverage**: `NativeBattery` + Batch 1 + Batch 2 + Batch 3 `PipaVenus`, `PipaDisplay`, `PipaDisplayPort` + Track A `PipaCamera`): **24 standalone C11 host tests** (+ `A650GmuTests` in CI) compiled & executed cleanly under GCC 15 (`-std=c11 -O2 -Wall -Wextra -Werror`, 0 warnings), firmware extractors verified against local stock firmware (zero proprietary blobs tracked in Git).
->   - Safe `--dry-run`-default **Multi-OS Dual-Boot Toolkit** ([`docs/MULTIBOOT.md`](docs/MULTIBOOT.md), `scripts/setup-multiboot.py`, 7/7 Python tests PASS) and **GitHub Actions CI** (`.github/workflows/ci.yml`: `host-verify` + `uefi-build`).
-> - **Known remaining build/hardware caveats (tracked transparently):**
->   - **Hardware untested:** Neither the 3-tier SW-PAC stack (`arm64e` on ARMv8.2-A SM8250) nor the new Batch 1/2/3 peripheral drivers have been booted on physical tablet silicon yet.
->   - **macOS build host required for full kernel/display/IPSW build:** The Linux host used to prepare this repo lacks LLVM/LLD 22 (`clang`/`lld-link`/`llvm-lib`/`llvm-rc`), `dtc`, `mtools`, Xcode 26.6, and Apple IPSWs.
->   - **`xnu-12377` display bindings & `sleh.c` patch context:** `scripts/build-gop-legacy-display.py` still carries iPadOS 17.7.11 (`arm64-apple-ios17.0` / `0xfffffff0...`) class bindings; linking the display stack against `xnu-12377` (`ipados-26/27` / `macos-27`) requires generating `26C5035r`/`24A446` class fixtures from the fetched kernelcache (analogous to `UniXNU-sheng`'s `build-gop-legacy-display-27.py`). Additionally, `patches/xnu-12377/03-sw-pac-sleh-synchronous.patch` should have its `sleh_synchronous` context refreshed against fetched `xnu-12377.121.6` `osfmk/arm64/sleh.c` on the macOS build host (especially for iPadOS 26/27 profiles that do not apply `xnuconfig-timebase-trap-count.patch`).
+**What was tested on a tablet.** macOS 27.3 is in daily use on our Xiaomi Pad 6, installed in `boot_b`. The
+[feature matrix](#feature-matrix-macos-273-on-our-tablet-2026-12-27) lists what works. iPadOS 17.7.11 ran on this tablet
+in the original port by xVanTuring; we have not repeated that with this code. The iPadOS 26 and 27 profiles are checked
+on a computer only.
+
+**What a build needs that is not here:**
+
+- the patches in [`patches/submodules`](patches/submodules/README.md), applied to the repositories they name,
+  including the Metal driver for the Adreno 650;
+- the firmware files in [`proprietary-files.txt`](proprietary-files.txt) and Apple's IPSW, which you supply;
+- for video decoding, the add-on [PipaVenus](https://github.com/7HE-W0R1D/PipaVenus).
+
+There is no one-command build on GitHub yet: `macos-build.yml` expects a firmware release that this repository does
+not have.
 
 ---
 
-## Feature matrix (native macOS on our tablet, 2026-12-09)
+## Feature matrix (macOS 27.3 on our tablet, 2026-12-27)
 
 Copied from the private `macOS-pipa` hardware-testing workspace (see [`porting.toml`](porting.toml) for this repository's record):
 
@@ -36,9 +34,9 @@ Copied from the private `macOS-pipa` hardware-testing workspace (see [`porting.t
 
 | Feature | State | What we observed | Evidence |
 | --- | --- | --- | --- |
-| Boot to macOS (XNU, IOKit, APFS root, launchd) | ✅ | Kernel, drivers, root and Data mounts, launchd and early userspace, from RAM boots | physically booted |
+| Boot to macOS (XNU, IOKit, APFS root, launchd) | ✅ | Kernel, drivers, root and Data mounts, launchd and early userspace; starts from storage (`boot_b`) without a computer | physically booted |
 | Display (1800×2880 panel) | ✅ | Framebuffer scanout through boot and at the lock screen | physically booted |
-| GPU (Adreno 650, NativeMetal) | ✅ | Desktop, Maps and Safari draw through a NativeMetal A650 port (not in this repository yet). Scripted scrolling on 2026-12-27: System Settings about 52 frames/s, Maps about 48. A GPU hang is recovered by a restart | device-measured |
+| GPU (Adreno 650, NativeMetal) | ✅ | Desktop, Maps and Safari draw through the NativeMetal A650 port in [`patches/submodules`](patches/submodules/README.md). Scripted scrolling on 2026-12-27: System Settings about 52 frames/s, Maps about 48. A GPU hang is recovered by a restart | device-measured |
 | Lock screen | ✅ | Reached repeatedly, about 5:15–6:05 after upload | physically booted, owner observed |
 | Sign-in and desktop | ✅ | Automatic sign-in; idle load about 1. Until the first window: Calculator 1.9 s, Safari 2.4 s, System Settings 2.8 s (medians, 2026-12-27) | device-measured |
 | Touch screen | ✅ | Fingers work as a native touch screen in macOS 27 (perf30). Reporting the pen as a stylus is built, not booted | owner observed |
@@ -46,7 +44,7 @@ Copied from the private `macOS-pipa` hardware-testing workspace (see [`porting.t
 | **Wi-Fi (QCA6390)** | ✅ | macOS sees and controls it as a normal Wi-Fi interface: joins by itself after boot, power off/on and rejoin in about 10 s, stable address, WPA2/WPA3, 720 Mbit/s link, about 50 Mbit/s over ssh. A network was also joined by hand in System Settings. The automatic join still uses a test-only `join.txt` | device-measured, owner-reported |
 | Bluetooth (QCA6390) | 🟡 | Controller On after boot under macOS's own `bluetoothd` (patched copy, test images only); scanning finds nearby devices. Pairing with a phone and a headset works and the headset plays, but it crackles (perf49). Pairings do not survive a restart | physically booted, device-measured |
 | Speakers (4× AW88261) | ✅ | All four amplifiers drive, at -30 dB by default | device-measured |
-| Magnetic keyboard and trackpad | 🟡 | Keyboard works; the trackpad is a native multitouch trackpad. Scrolling could stop half way; a change for that is included and not yet judged by a person | owner observed |
+| Magnetic keyboard and trackpad | ✅ | Keyboard works; the trackpad is a native multitouch trackpad. Scrolling that stopped half way is fixed (owner: "trackpad feels good") | owner observed |
 | USB host / USB-C | 🟡 | A USB keyboard and a flash drive worked in RAM boots (2026-12-14) | device-measured |
 | Video decode (Venus) | 🟡 | H.264 on the video chip through the add-on [PipaVenus](https://github.com/7HE-W0R1D/PipaVenus), kept apart because it is GPL-2.0-only; its `install.sh` adds it to this tree. Without it: not connected | device-measured |
 | Pen | 🟡 | Scrolls, clicks and drags as a pointer; dragging a window needs a short hold | owner observed |
@@ -54,7 +52,7 @@ Copied from the private `macOS-pipa` hardware-testing workspace (see [`porting.t
 | Light sensor, microphone | 🟡 | Light sensor reads; one microphone records | device-measured |
 | DisplayPort | ⬜ | Host tests only | host fixtures |
 | Battery, charging, thermal, sleep | 🟡 | Charges; sleep and wake work, but sleep still draws far too much power. The CPU keeps full speed to 75 °C, ramps down to 92 °C and is clamped at 95 °C | device-measured |
-| Stability | 🟡 | Sudden resets without a panic have happened, cause unknown. Last image: 9 h up, mostly idle | device-measured |
+| Stability | 🟡 | Sudden resets without a panic have happened, cause unknown. Longest recent run: 10.5 h, mostly idle | device-measured |
 
 ---
 
@@ -209,33 +207,33 @@ To keep macOS on the tablet without a computer (flash the boot image to `boot_b`
 
 | Subsystem | Files | Boot Arg | Host / Build Verification | Hardware Status |
 | --- | --- | --- | --- | --- |
-| Battery (PM8150B FG/SMB5) | `NativeBattery.cpp`, `NativeBatteryBoard.h`, `NativeBatteryTests.c`, `NativeBatteryReview.md` | `pipa-battery=<0..2>` | `NativeBatteryTests.c` PASS | Untested on hardware |
-| USB Host (DWC3/xHCI) | `PipaUsbHost.{h,cpp}`, `UsbHostBoard.h`, `UsbHostTests.c` | `pipa-usb=<0..5>` | `UsbHostTests.c` PASS | Untested on hardware |
-| Thermal & EPSS CPUFreq | `PipaThermal.{h,cpp}`, `ThermalBoard.h`, `ThermalTests.c` | `pipa-thermal=<0..2>` | `ThermalTests.c` PASS | Untested on hardware |
-| Wi-Fi (QCA6390 + PCIe0) | `PipaWifiPcie.{h,cpp}`, `WifiPcieBoard.h`, `WifiPcieTests.c`, `drivers/PipaAth11kWifi/` | `pipa-wifi=<1..5>` | `WifiPcieTests.c`, `PipaAth11kTests.c`, `build-pipa-ath11k.py --check`, `extract-wifi-firmware.py --verify` PASS | Untested on hardware |
-| Display Backlight (KTZ8866) | `PipaBacklight.{h,cpp}`, `BacklightBoard.h`, `BacklightTests.c` | `pipa-backlight=<0..4>` | `BacklightTests.c` PASS | Untested on hardware |
-| Bluetooth (QCA6390 H4) | `PipaBluetooth.{h,cpp}`, `BluetoothBoard.h`, `BluetoothTests.c` | `pipa-bt=<0..4>` | `BluetoothTests.c`, `extract-bt-audio-firmware.py --check` PASS | Untested on hardware |
-| Internal Audio (Quad AW88261) | `PipaAudio.{h,cpp}`, `AudioBoard.h`, `AudioTests.c` | `pipa-audio=<0..5>` | `AudioTests.c`, `extract-bt-audio-firmware.py --check` PASS | Untested on hardware |
-| WCD9380 Mics & Analog USB-C Audio | `PipaWcd9380.{h,cpp}`, `Wcd9380Board.h`, `Wcd9380Tests.c` | `pipa-wcd9380=<0..4>` | `Wcd9380Tests.c` PASS | Untested on hardware |
-| Sensors (SLPI/Hall) & PSCI Sleep | `PipaSensorsSleep.{h,cpp}`, `SensorsSleepBoard.h`, `SensorsSleepTests.c` | `pipa-sensors=<0..3>`, `pipa-sleep=<0..3>` | `SensorsSleepTests.c` PASS | Untested on hardware |
-| USB-C Role Switch & FSA4480 Mux | `PipaUsbC.{h,cpp}`, `UsbCBoard.h`, `UsbCTests.c` | `pipa-usbc=<0..4>` | `UsbCTests.c` PASS | Untested on hardware |
-| 33W Fast Charging (BQ2597x/SC8551) | `PipaFastCharge.{h,cpp}`, `FastChargeBoard.h`, `FastChargeTests.c` | `pipa-fastcharge=<0..4>` | `FastChargeTests.c` PASS | Untested on hardware |
-| Official Magnetic Keyboard (`nanosic,803`) | `PipaKeyboard.{h,cpp}`, `KeyboardBoard.h`, `KeyboardTests.c` | `pipa-kbd=<0..4>` | `KeyboardTests.c` PASS | Untested on hardware |
-| Smart Pen Charger (`rx1665`) & WGP Stylus | `PipaPenCharger.{h,cpp}`, `PenChargerBoard.h`, `PenChargerTests.c` | `pipa-pen=<0..4>` | `PenChargerTests.c` PASS | Untested on hardware |
-| Hardware Video Codec (Venus Iris2 / HFI) | `PipaVenus.{h,cpp}`, `VenusBoard.h`, `VenusTests.c`, `scripts/extract-venus-firmware.py` | `pipa-venus=<0..4>` | `VenusTests.c`, `extract-venus-firmware.py --check` PASS | Untested on hardware |
+| Battery (PM8150B FG/SMB5) | `NativeBattery.cpp`, `NativeBatteryBoard.h`, `NativeBatteryTests.c`, `NativeBatteryReview.md` | `pipa-battery=<0..2>` | `NativeBatteryTests.c` PASS | Works |
+| USB Host (DWC3/xHCI) | `PipaUsbHost.{h,cpp}`, `UsbHostBoard.h`, `UsbHostTests.c` | `pipa-usb=<0..5>` | `UsbHostTests.c` PASS | Keyboard and flash drive worked |
+| Thermal & EPSS CPUFreq | `PipaThermal.{h,cpp}`, `ThermalBoard.h`, `ThermalTests.c` | `pipa-thermal=<0..2>` | `ThermalTests.c` PASS | Works |
+| Wi-Fi (QCA6390 + PCIe0) | `PipaWifiPcie.{h,cpp}`, `WifiPcieBoard.h`, `WifiPcieTests.c`, `drivers/PipaAth11kWifi/` | `pipa-wifi=<1..5>` | `WifiPcieTests.c`, `PipaAth11kTests.c`, `build-pipa-ath11k.py --check`, `extract-wifi-firmware.py --verify` PASS | Works |
+| Display Backlight (KTZ8866) | `PipaBacklight.{h,cpp}`, `BacklightBoard.h`, `BacklightTests.c` | `pipa-backlight=<0..4>` | `BacklightTests.c` PASS | Works |
+| Bluetooth (QCA6390 H4) | `PipaBluetooth.{h,cpp}`, `BluetoothBoard.h`, `BluetoothTests.c` | `pipa-bt=<0..4>` | `BluetoothTests.c`, `extract-bt-audio-firmware.py --check` PASS | Partial, see matrix |
+| Internal Audio (Quad AW88261) | `PipaAudio.{h,cpp}`, `AudioBoard.h`, `AudioTests.c` | `pipa-audio=<0..5>` | `AudioTests.c`, `extract-bt-audio-firmware.py --check` PASS | Works |
+| WCD9380 Mics & Analog USB-C Audio | `PipaWcd9380.{h,cpp}`, `Wcd9380Board.h`, `Wcd9380Tests.c` | `pipa-wcd9380=<0..4>` | `Wcd9380Tests.c` PASS | One microphone works; analog USB-C audio untested |
+| Sensors (SLPI/Hall) & PSCI Sleep | `PipaSensorsSleep.{h,cpp}`, `SensorsSleepBoard.h`, `SensorsSleepTests.c` | `pipa-sensors=<0..3>`, `pipa-sleep=<0..3>` | `SensorsSleepTests.c` PASS | Light sensor and sleep work; sleep draws too much power |
+| USB-C Role Switch & FSA4480 Mux | `PipaUsbC.{h,cpp}`, `UsbCBoard.h`, `UsbCTests.c` | `pipa-usbc=<0..4>` | `UsbCTests.c` PASS | Partial |
+| 33W Fast Charging (BQ2597x/SC8551) | `PipaFastCharge.{h,cpp}`, `FastChargeBoard.h`, `FastChargeTests.c` | `pipa-fastcharge=<0..4>` | `FastChargeTests.c` PASS | Charges; 33 W not measured |
+| Official Magnetic Keyboard (`nanosic,803`) | `PipaKeyboard.{h,cpp}`, `KeyboardBoard.h`, `KeyboardTests.c` | `pipa-kbd=<0..4>` | `KeyboardTests.c` PASS | Works |
+| Smart Pen Charger (`rx1665`) & WGP Stylus | `PipaPenCharger.{h,cpp}`, `PenChargerBoard.h`, `PenChargerTests.c` | `pipa-pen=<0..4>` | `PenChargerTests.c` PASS | Pen works; charger untested |
+| Hardware Video Codec (Venus Iris2 / HFI) | `PipaVenus.{h,cpp}`, `VenusBoard.h`, `VenusTests.c`, `scripts/extract-venus-firmware.py` | `pipa-venus=<0..4>` | `VenusTests.c`, `extract-venus-firmware.py --check` PASS | H.264 works with PipaVenus |
 | Native MDSS/DPU + Dual-DSI Display (60–144 Hz) | `PipaDisplay.{h,cpp}`, `DisplayBoard.h`, `DisplayTests.c` | `pipa-display=<0..4>`, `pipa-display-hz=<60\|90\|120\|144>` | `DisplayTests.c` PASS | Untested on hardware |
 | USB-C DisplayPort Alt Mode (DP 1.4) | `PipaDisplayPort.{h,cpp}`, `DisplayPortBoard.h`, `DisplayPortTests.c` | `pipa-dp=<0..4>`, `pipa-dp-orient=<1\|2>` | `DisplayPortTests.c` PASS | Untested on hardware |
-| Rear & Front Cameras (CAMSS / OV13B10 + Hi-846 DTBO) | `PipaCamera.{h,cpp}`, `CameraBoard.h`, `CameraTests.c` | `pipa-camera=<0..4>` | `CameraTests.c` PASS | Untested on hardware |
-| SW-PAC Tier 1 Rewriter & Rootfs Pipeline | `scripts/rewrite-arm64e-pac.py`, `scripts/prepare-arm64e-rootfs.py` (+ `test-*.py`) | Offline CLI | 14/14 + 3/3 Python `unittest` PASS | Untested on hardware |
-| SW-PAC Tier 2 Dynamic In-Place Patcher | `PipaSwPacPatcher.{h,cpp}`, `SwPacPatcherBoard.h`, `SwPacPatcherTests.c` | `sw-pac-rewrite=<0\|1>` | `SwPacPatcherTests.c` PASS | Untested on hardware |
-| SW-PAC Tier 3 EL0+EL1 Trap Emulator & XNU 12377 Patches | `PipaSwPac.{h,cpp}`, `SwPacBoard.h`, `SwPacTests.c`, `patches/xnu-12377/` | `sw-pac=<canonical\|qarma\|off>` | `SwPacTests.c` PASS, `git apply --stat` PASS | Untested on hardware |
+| Rear & Front Cameras (CAMSS / OV13B10 + Hi-846 DTBO) | `PipaCamera.{h,cpp}`, `CameraBoard.h`, `CameraTests.c` | `pipa-camera=<0..4>` | `CameraTests.c` PASS | Both cameras appear; needs register lists |
+| SW-PAC Tier 1 Rewriter & Rootfs Pipeline | `scripts/rewrite-arm64e-pac.py`, `scripts/prepare-arm64e-rootfs.py` (+ `test-*.py`) | Offline CLI | 14/14 + 3/3 Python `unittest` PASS | In use (macOS 27.3) |
+| SW-PAC Tier 2 Dynamic In-Place Patcher | `PipaSwPacPatcher.{h,cpp}`, `SwPacPatcherBoard.h`, `SwPacPatcherTests.c` | `sw-pac-rewrite=<0\|1>` | `SwPacPatcherTests.c` PASS | In use (macOS 27.3) |
+| SW-PAC Tier 3 EL0+EL1 Trap Emulator & XNU 12377 Patches | `PipaSwPac.{h,cpp}`, `SwPacBoard.h`, `SwPacTests.c`, `patches/xnu-12377/` | `sw-pac=<canonical\|qarma\|off>` | `SwPacTests.c` PASS, `git apply --stat` PASS | In use (macOS 27.3) |
 | Multi-OS Partitioning / Dual-Boot Toolkit | `docs/MULTIBOOT.md`, `scripts/setup-multiboot.py`, `scripts/test-multiboot.py` | `--dry-run` CLI | 7/7 Python `unittest` PASS | Dry-run planner (host-verified) |
 | Quiet Ramoops & Daemon-Trim Policy | `BootRamoops.c`, `BootWatchdogPolicy.c`, `PerfPolicyTests.c` | `ramoops-quiet=1`, `trim-daemons=1`, `pipa-perf=1` (opt-in) | `PerfPolicyTests.c` PASS | Untested on hardware |
 | GitHub Actions CI (`host-verify` + `uefi-build`) | `.github/workflows/ci.yml` | GitHub Actions | YAML & local command parity PASS | Runs on `ubuntu-latest` |
 
 ### Max Performance Opt-In Boot-Arg Presets
 
-Default `board.toml` `kernel_args` keep full bring-up diagnostics (100 ms `BootRamoops` flush, 10 s telemetry rows, and debug logs) **enabled by default** until real Xiaomi Pad 6 bring-up testing completes. Once verified on hardware, pass any combination of the opt-in performance boot args via `--kernel-arg`:
+Default `board.toml` `kernel_args` keep full bring-up diagnostics (100 ms `BootRamoops` flush, 10 s telemetry rows, and debug logs) **enabled by default**. Pass any combination of the opt-in performance boot args via `--kernel-arg`:
 
 | Boot Arg (opt-in, default `0`) | Subsystem | Effect |
 | --- | --- | --- |
