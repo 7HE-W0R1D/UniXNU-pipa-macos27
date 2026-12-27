@@ -48,7 +48,7 @@ Copied from the private `macOS-pipa` hardware-testing workspace (see [`porting.t
 | Speakers (4× AW88261) | ✅ | All four amplifiers drive, at -30 dB by default | device-measured |
 | Magnetic keyboard and trackpad | 🟡 | Keyboard works; the trackpad is a native multitouch trackpad. Scrolling could stop half way; a change for that is included and not yet judged by a person | owner observed |
 | USB host / USB-C | 🟡 | A USB keyboard and a flash drive worked in RAM boots (2026-12-14) | device-measured |
-| Video decode (Venus) | ❌ | Not connected in this repository | host-verified |
+| Video decode (Venus) | 🟡 | H.264 on the video chip through the add-on [PipaVenus](https://github.com/7HE-W0R1D/PipaVenus), kept apart because it is GPL-2.0-only; its `install.sh` adds it to this tree. Without it: not connected | device-measured |
 | Pen | 🟡 | Scrolls, clicks and drags as a pointer; dragging a window needs a short hold | owner observed |
 | Cameras | 🟡 | Both cameras appear in macOS. The register lists come from the stock ROM and are not in this repository; without them the camera code stays off | device-measured |
 | Light sensor, microphone | 🟡 | Light sensor reads; one microphone records | device-measured |
