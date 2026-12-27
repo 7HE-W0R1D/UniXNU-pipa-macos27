@@ -38,21 +38,23 @@ Copied from the private `macOS-pipa` hardware-testing workspace (see [`porting.t
 | --- | --- | --- | --- |
 | Boot to macOS (XNU, IOKit, APFS root, launchd) | ✅ | Kernel, drivers, root and Data mounts, launchd and early userspace, from RAM boots | physically booted |
 | Display (1800×2880 panel) | ✅ | Framebuffer scanout through boot and at the lock screen | physically booted |
-| GPU (Adreno 650, Turnip/Metal addon) | 🟡 | WindowServer gets a Metal device and draws the lock screen (152/152 submissions); about 10 fps | physically booted |
+| GPU (Adreno 650, NativeMetal) | ✅ | Desktop, Maps and Safari draw through a NativeMetal A650 port (not in this repository yet). Scripted scrolling on 2026-12-27: System Settings about 52 frames/s, Maps about 48. A GPU hang is recovered by a restart | device-measured |
 | Lock screen | ✅ | Reached repeatedly, about 5:15–6:05 after upload | physically booted, owner observed |
-| Sign-in and desktop | ✅ | Auto-login signs in `admin` and the desktop appears (Finder, Dock, menu bar). Very slow (load about 550); System Settings does not open yet | physically booted, owner-observed |
+| Sign-in and desktop | ✅ | Automatic sign-in; idle load about 1. Until the first window: Calculator 1.9 s, Safari 2.4 s, System Settings 2.8 s (medians, 2026-12-27) | device-measured |
 | Touch screen | ✅ | Fingers work as a native touch screen in macOS 27 (perf30). Reporting the pen as a stylus is built, not booted | owner observed |
 | Backlight | ✅ | KTZ8866 answers; brightness self-test 1009 → 504 → 1009 readback passes. Nothing in macOS calls it yet | device-measured |
 | **Wi-Fi (QCA6390)** | ✅ | macOS sees and controls it as a normal Wi-Fi interface: joins by itself after boot, power off/on and rejoin in about 10 s, stable address, WPA2/WPA3, 720 Mbit/s link, about 50 Mbit/s over ssh. A network was also joined by hand in System Settings. The automatic join still uses a test-only `join.txt` | device-measured, owner-reported |
 | Bluetooth (QCA6390) | 🟡 | Controller On after boot under macOS's own `bluetoothd` (patched copy, test images only); scanning finds nearby devices. Pairing with a phone and a headset works and the headset plays, but it crackles (perf49). Pairings do not survive a restart | physically booted, device-measured |
-| Speakers (4× AW88261) | 🟡 | macOS's own sounds play through the speakers, switched on automatically at -30 dB (perf49), and the owner has heard them. One of the four amplifiers (`sr`) does not drive its speaker yet | physically booted, device-measured |
-| Magnetic keyboard | ⬜ | HID publication seen in the log; no keypress verified | device log |
-| USB host / USB-C | 🟡 | xHCI starts; the USB data path is not verified | device log |
-| Video decode (Venus) | ❌ | Not connected (firmware validated on the host only) | host-verified |
+| Speakers (4× AW88261) | ✅ | All four amplifiers drive, at -30 dB by default | device-measured |
+| Magnetic keyboard and trackpad | 🟡 | Keyboard works; the trackpad is a native multitouch trackpad. Scrolling could stop half way; a change for that is included and not yet judged by a person | owner observed |
+| USB host / USB-C | 🟡 | A USB keyboard and a flash drive worked in RAM boots (2026-12-14) | device-measured |
+| Video decode (Venus) | ❌ | Not connected in this repository | host-verified |
 | Pen | 🟡 | Scrolls, clicks and drags as a pointer; dragging a window needs a short hold | owner observed |
-| Sensors, cameras, DisplayPort | ⬜ | Board fixtures pass on the host; not brought up on the device | host fixtures |
-| Battery, charging, thermal, sleep | 🟡 | Charges at about +1.9 A from the Mac with a 3,000 mA limit at 5 V; the limit dropped to 500 mA once and recovered. Longer runs and sleep untested | device-measured |
-| Performance | 🟡 | Much improved on 2026-12-10: with the Tier 2 PAC rewrite fixed and extended to the whole shared cache, load average about 1–2 on the idle desktop at 12–16 min (was about 320), PAC traps 0.39 M/s (was about 9 M/s), 17–26 fps display pacing; main executables still trap | device-measured |
+| Cameras | 🟡 | Both cameras appear in macOS. The register lists come from the stock ROM and are not in this repository; without them the camera code stays off | device-measured |
+| Light sensor, microphone | 🟡 | Light sensor reads; one microphone records | device-measured |
+| DisplayPort | ⬜ | Host tests only | host fixtures |
+| Battery, charging, thermal, sleep | 🟡 | Charges; sleep and wake work, but sleep still draws far too much power. The CPU keeps full speed to 75 °C, ramps down to 92 °C and is clamped at 95 °C | device-measured |
+| Stability | 🟡 | Sudden resets without a panic have happened, cause unknown. Last image: 9 h up, mostly idle | device-measured |
 
 ---
 
@@ -80,6 +82,7 @@ Qualcomm SM8250 (Kryo 585: 4× Cortex-A55 + 4× Cortex-A77) implements **ARMv8.2
 | `configs/pipa_ipados26_defconfig` | Kernel defconfig for iPadOS 26.5.2 (`arm64e`, `CONFIG_XNU_SW_PAC=y`) |
 | `configs/pipa_ipados27_defconfig` | Kernel defconfig for iPadOS 27.0.1 (`arm64e`, `CONFIG_XNU_SW_PAC=y`) |
 | `configs/pipa_macos_defconfig` | Kernel defconfig for macOS 27.3 (`arm64e`, `CONFIG_XNU_SW_PAC=y`) |
+| `patches/submodules/` | Changes to the pinned submodules and UniXNU components, see its `README.md` |
 | `patches/xnu-12377/` | XNU 12377 `HAS_SW_PAC` patch series (`series`, `01-sw-pac-config-and-keys.patch`, `02-sw-pac-canonical-pointers.patch`, `03-sw-pac-sleh-synchronous.patch`) |
 | `scripts/rewrite-arm64e-pac.py` | Tier 1 offline static ARM64e PAC/LRCPC/PSTATE rewriter (`scripts/test-rewrite-arm64e-pac.py`, 14 tests) |
 | `scripts/prepare-arm64e-rootfs.py` | One-command Tier 1 rootfs / IPSW / `dyld_shared_cache` staging pipeline (`scripts/test-prepare-arm64e-rootfs.py`, 3 tests) |
@@ -281,6 +284,15 @@ python3 scripts/extract-venus-firmware.py --check
   - Default remains **`pipa-metal=turnip`** (Mesa Turnip / `AdrenoMetal`); pass `pipa-metal=hakios` to opt in.
   - `drivers/PipaHakiosMetal/` (`A650MetalBoard.h`, `PipaHakiosMetal.{h,c}`, `scripts/build-hakios-metal.py --check`): Adreno 650 (`a6xx_gen3`, `0x06050002`, 1152 KiB GMEM, 3 CCUs, `96x16` tile align, `has_lpac=0`, UBWC 4.0, 12 Mesa `a650` magic regs) PM4/GMEM/UBWC runtime.
   - `package/PipaHakiosMetalBridge.{h,cpp}`: kernel `IOUserClient` bridge implementing selectors `0x7e` (IOSurface import), `0x7d`/`0x7b` (userptr import), and `0x7f` (zero-copy `PipaDisplay` scanout via weak-imported `pipa_display_present_phys()`).
+
+### Credits
+
+- Started from [DevEslam1/UniXNU-pipa-macos27](https://github.com/DevEslam1/UniXNU-pipa-macos27) (Eslam Mahmoud, commit `0132417`) and, before it, xVanTuring's UniXNU-pipa and its driver repositories (`PipaUfs`, `Adreno650`, `ArmSmmu4K`, `GopFramebuffer`). BSD-2-Clause-Patent.
+- [UniXNU](https://github.com/UniXNU): the build system, `ArmCpu`, `Ath12kWifi`, `QcaBluetooth`, `NativeMetal`; [UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng): Wi-Fi interface, audio DSP protocol, multitouch trackpad framing (`KeyboardCover.cpp`, `Wn8030.c`). BSD-2-Clause-Patent; the files name what they adapt.
+- UniXNU-gts7xlwifi: the SM8250 camera capture sequence followed by `package/CameraCapture.h`. BSD-2-Clause-Patent.
+- Linux: register addresses, bit meanings, clock and power sequences were read from its sources, which the comments name. No Linux file is included here.
+- Mesa (MIT): Adreno 650 constants.
+- Xiaomi's published kernel (`pipa-t-oss`): keyboard frame layout and backlight table facts.
 
 ### Third-Party Attributions & Licenses
 
