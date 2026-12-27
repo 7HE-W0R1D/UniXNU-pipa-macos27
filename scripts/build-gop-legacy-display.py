@@ -89,8 +89,8 @@ if not _have_full_inputs:
     fp_dir=OUT/'first-pass';fp_dir.mkdir(exist_ok=True)
     objs=[]
     src_hashes={}
-    for name in ('PipaWifiPcie','PipaAirport','PipaBacklight','PipaBluetooth','PipaAudio','PipaAdsp','PipaApr','PipaSound','PipaWcd9380',
-                 'PipaSensorsSleep','PipaVenus','PipaSwPacPatcher','PipaSwPac','PipaCamera',
+    for name in ('PipaWifiPcie','PipaAirport','PipaBacklight','PipaBluetooth','PipaAudio','PipaAdsp','PipaSlpi','PipaApr','PipaSound','PipaWcd9380',
+                 'PipaSensorsSleep','PipaPlatformSleep','PipaVenus','PipaSwPacPatcher','PipaSwPac','PipaCamera',
                  'PipaHakiosMetalBridge'):
         src=ROOT/'kits/pipa'/f'{name}.cpp'
         o=fp_dir/f'{name}.o';_cxx(src,o);objs.append(o)
@@ -287,6 +287,7 @@ public:
             318:' virtual IOReturn setNotifyTagMaskGated(uint32_t,void *,uint32_t)=0;\n',
             320:' virtual IOReturn supportedFrameInfo(uint32_t,uint32_t *,char *,uint32_t *)=0;\n',
             343:' virtual IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t);\n',
+            345:' virtual IOReturn setAPIPowerState(unsigned long,IOService *);\n',
             361:' virtual IOReturn factoryPortal(void *,task_t)=0;\n',
             362:' virtual IOReturn executeFactoryConfigurations()=0;\n',
             365:' virtual void getDisplayDimensions(uint32_t *,uint32_t *);\n',
@@ -862,6 +863,7 @@ public:
                 279:'    virtual OSNumber *newProductIDNumber() const;\n',
                 284:'    virtual IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const = 0;\n',
                 285:'    virtual IOReturn handleReport(IOMemoryDescriptor *report, IOHIDReportType reportType = kIOHIDReportTypeInput, IOOptionBits options = 0);\n',
+                286:'    virtual IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options = 0);\n',
                 287:'    virtual IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options = 0);\n',
             }
             for si in range(272,334):
@@ -896,7 +898,7 @@ public:
             hcomp=[hrelocs.get(hvtable+16+i*8) for i in range(334)]
             require(all(hcomp) and (hvtable+16+334*8) not in hrelocs,
                     f'Expected exact 334-slot PipaMacHidInput vtable (missing={[i for i,x in enumerate(hcomp) if not x][:8]})')
-            for si in (12,22,77,79,132,133,137,138,190,191,195,196,197,205,236,244,275,277,284,285):
+            for si in (12,22,77,79,132,133,137,138,190,191,195,196,197,205,236,244,275,277,278,279,284,285,286,287):
                 w_off=hvsec['fileoff']+(hvtable+16+si*8-hvsec['va'])
                 w_val=struct.unpack_from('<Q',hraw,w_off)[0]
                 got_div=(w_val>>32)&0xffff
@@ -1267,6 +1269,21 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
         _use_macos27_kbd=False
         _use_macos27_usb=False
         _use_macos27_bt=False
+    # The software AppleKeyStore (state answers and key wrapping) with its probe: plain IOService/IOUserClient subclasses of the open
+    # kernel, so no family bindings. Without it macOS reads "never unlocked since boot": widgets stay empty, secd cannot store an item.
+    _keystore_src=ROOT/'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp'
+    _use_keystore=bool(_use_macos27_display and _keystore_src.is_file() and (ROOT/'kits/pipa/KeyStoreProbe.cpp').is_file())
+    if _use_keystore:
+        ks_o=fp_dir/'NativeKeyStoreEvents.o';ks_lo=fp_dir/'NativeKeyStoreEvents.late.o'
+        _cxx(_keystore_src,ks_o)
+        run([objcopy,'--remove-section=__DATA,__mod_init_func',
+             '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp',ks_o,ks_lo])
+        require(_text_bytes(ks_o)==_text_bytes(ks_lo),'NativeKeyStoreEvents: text changed during late init staging')
+        ks_probe=ROOT/'kits/pipa/KeyStoreProbe.cpp';ks_probe_o=fp_dir/'KeyStoreProbe.o'
+        _cxx(ks_probe,ks_probe_o)
+        objs+=[ks_lo,ks_probe_o]
+        for src in (_keystore_src,ks_probe):src_hashes[str(src.relative_to(ROOT))]=sha(src)
+        print('PASS: AppleKeyStore state service staged')
     # Weak defaults for weak_import telemetry/driver hooks referenced by BootRamoops.c,
     # PipaVenus.cpp, PipaWifiPcie.cpp, PipaSwPac.cpp, and LegacyDisplayProbe.cpp when
     # optional archives are not linked (Mach-O static kernel links require every weak_import to resolve).
@@ -1310,8 +1327,9 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
             'F void *native_gop_handoff_memory(void) { return 0; }\n'
         )
     else:
+        if not _use_keystore:
+            weak_lines.append('F void native_keystore_probe(void) {}\n')
         weak_lines.append(
-            'F void native_keystore_probe(void) {}\n'
             'F void native_gestures_probe(void) {}\n'
             'F void pipa_pen_charger_probe(void) {}\n'
             'F void pipa_pen_handle_touch_frame_stub(const uint8_t *f, size_t l, uint32_t x, uint32_t y) __asm__("__Z27pipa_pen_handle_touch_framePKhmjj");\n'
@@ -1320,10 +1338,8 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
             'F void native_flip_frame_offered(void) {}\n'
             'F void native_adreno_arm_display_watch(uint32_t a, uint32_t b, uint32_t c, _Bool d) { (void)a; (void)b; (void)c; (void)d; }\n'
             'F void native_adreno_disarm_display_watch(void) {}\n'
-            'F _Bool native_adreno_fences(uint32_t *a, uint32_t *b) { (void)a; (void)b; return 0; }\n'
-            'F _Bool native_adreno_fences_detail(uint32_t *a, uint32_t *b, uint32_t *c) { (void)a; (void)b; (void)c; return 0; }\n'
+            # pipa: native_adreno_fences, _fences_detail and _surface_fence come from package/GpuProbe.cpp (the display's direct scanout).
             'F void native_adreno_register_display_wake(void (*cb)(void *), void *ctx) { (void)cb; (void)ctx; }\n'
-            'F _Bool native_adreno_surface_fence(uint64_t a, uint64_t b, uint64_t c, void *d) { (void)a; (void)b; (void)c; (void)d; return 0; }\n'
             'F _Bool native_gpu_trace_enabled(void) { return 0; }\n'
             'F void native_gpu_trace_record(uint32_t a, uint32_t b, uint64_t c, uint64_t d) { (void)a; (void)b; (void)c; (void)d; }\n'
             'F int native_legacy_vsync_kick(void) { return 0; }\n'
@@ -1523,7 +1539,7 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
         # /dev/cu.BLTH for bluetoothd (QcaBluetooth's serial front end), compiled as a BSD kernel source.
         tty_rec=json.loads((ROOT/'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_exec.o.json').read_text().strip().rstrip(','))
         # The audio DSP's protocol code (PipaAdsp.cpp, from UniXNU-sheng) and the APR sysctls are built the same way.
-        for bsd_name in ('PipaBluetoothTty','PipaAdspFirmware','PipaAprSysctl','QcomGlink','QcomMdt','QcomQmp','QcomRpmh','QcomSmem',
+        for bsd_name in ('PipaBluetoothTty','PipaAdspFirmware','PipaAprSysctl','PipaAlsSysctl','PipaSlpiDev','PipaProf','QcomGlink','QcomMdt','QcomQmp','QcomRpmh','QcomSmem',
                          'QcomSmp2p','FatVolume'):
             tty_src=ROOT/'kits/pipa'/f'{bsd_name}.c';tty_o=fp_dir/f'{bsd_name}.o';tty_cmd=[];ta=tty_rec['arguments'];ti=0
             while ti<len(ta):

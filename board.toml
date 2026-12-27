@@ -406,11 +406,17 @@ root_match_volume_uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
 macos_identity = true
 
 [os_overrides."macos-27.3-26C5035r".payload.runtime]
+# repro: the runtime builder sheng's base [payload.runtime] gives its macOS override (the fork has no base table)
+tool = "scripts/build-boot-runtime.py"
 target = "macos27"
 build = "26C5035r"
+# repro: the pipa macOS GPU addon is built outside the runtime (E56, build-macos27-metal-addon.py) and passed with
+# --gpu-addon/--owner-trust-cache; the runtime cannot source-build it for pipa (UniXNU targets Adreno740)
 gpu_addon = true
 data_seed_tool = "scripts/make-macos-data-seed.py"
 skip_setup = false
+# repro: IPSW trust caches for the owner trust bundle (UniXNU docs/porting/macos.md; as UniXNU-sheng)
+trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
 # Sized for an 80 GiB `unixnu` multiboot partition (preserving HyperOS on 256 GB UFS)
 # or full 106.59 GiB `userdata`: OS (~10.9 GiB) + SystemOS (~2.4 GiB) + App (~0.05 GiB)
 # + 1 GiB log reserve + 60 GiB Data = ~74.5 GiB <= 80 GiB with safe clearance.

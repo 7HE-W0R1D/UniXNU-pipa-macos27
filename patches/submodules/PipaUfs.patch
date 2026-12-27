@@ -1,0 +1,1419 @@
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index 6301862..ddeb5b2 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -30,6 +30,7 @@ extern const uint8_t verified_root_key[];
+ #include <pexpert/pexpert.h>
+ #include <kern/debug.h>
+ #include "GccUfs.h"
++#include "SlotMark.h"
+ #include "RootDiagnostics.h"
+ #include "TransferPoll.h"
+ #include "SmmuTakeover.h"
+@@ -89,14 +90,23 @@ public:
+ 
+ OSDefineMetaClassAndStructors (NativeUfs, IOService)
+ 
++// package/PipaCrumbs.h: area 5 (storage), the address's low half
++extern "C" unsigned pipa_crumb_begin (unsigned area, unsigned window, unsigned reg, unsigned value);
++extern "C" void pipa_crumb_end (unsigned token, unsigned value);
++
+ static uint32_t read32 (uintptr_t base, unsigned offset)
+ {
+-  return *reinterpret_cast<volatile uint32_t *> (base + offset);
++  const unsigned mark = pipa_crumb_begin (5, 0, static_cast<uint32_t> (base) + offset, 0);
++  const uint32_t value = *reinterpret_cast<volatile uint32_t *> (base + offset);
++  pipa_crumb_end (mark, value);
++  return value;
+ }
+ 
+ static void write32 (uintptr_t base, unsigned offset, uint32_t value)
+ {
++  const unsigned mark = pipa_crumb_begin (5, 0x80, static_cast<uint32_t> (base) + offset, value);
+   *reinterpret_cast<volatile uint32_t *> (base + offset) = value;
++  pipa_crumb_end (mark, value);
+ }
+ 
+ static bool contains (const char *data, size_t length, const char *needle)
+@@ -325,38 +335,64 @@ static bool dpuTlbFlush (uintptr_t cb)
+   for (unsigned spin = 0; spin < 100000; ++spin) if (!(read32 (cb, 0x7f4) & 1)) return true;
+   return false;
+ }
++// pipa: a physical address for the tables below 4 GiB (0 = allocate). See pipa_dpu_enable.
++static uint64_t gDpuFixedPa;
++static bool gDpuPipa;
++// pipa: how the bank is programmed, for kern.pipa_dpu_variant (one boot tries several; each attempt undoes itself at a fault).
++// bit 0 TCR2 SEP 7 (no sign extension, as Linux arm-smmu); bit 1 SCTLR AFE|TRE (as Linux); bit 2 cacheable inner-shareable walks;
++// bit 3 a standard level 1 -> level 2 layout instead of the self-referencing table; bit 4 the table in allocated DRAM, not the carve-out.
++extern "C" {volatile uint32_t pipa_dpu_variant = 1;}
+ static void dpuEnable (uintptr_t smmu, uintptr_t cb, uint32_t bank, uint32_t oldSctlr)
+ {
+-  (void) smmu;
+   const size_t bytes = (2 + kDpuSlots * kDpuSlotTables) * 4096;
+-  IOBufferMemoryDescriptor *tables = IOBufferMemoryDescriptor::inTaskWithOptions (
+-    kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
+-    static_cast<IOOptionBits> (kIOMemoryMapperNone), bytes, 4096);
+-  gDpuLock = IOLockAlloc ();
+-  if (!tables || !gDpuLock) {native_ufs_dpu_state = 0xdead0002U; return;}
+-  uint64_t *l1 = static_cast<uint64_t *> (tables->getBytesNoCopy ()), *l2 = l1 + 512;
+-  const uint64_t pa = tables->getPhysicalSegment (0, nullptr, kIOMemoryMapperNone);
++  uint64_t *l1 = nullptr, pa = 0;
++  if (!gDpuLock) gDpuLock = IOLockAlloc ();
++  if (gDpuFixedPa) {
++    static IOMemoryMap *fixedMap;
++    if (!fixedMap) {
++      IODeviceMemory *memory = IODeviceMemory::withRange (gDpuFixedPa, bytes);
++      fixedMap = memory ? memory->map (kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;   // normal non-cacheable: bzero may use dc zva
++      if (memory) memory->release ();
++    }
++    if (fixedMap) {l1 = reinterpret_cast<uint64_t *> (fixedMap->getVirtualAddress ()); pa = gDpuFixedPa;}
++  } else {
++    IOBufferMemoryDescriptor *tables = IOBufferMemoryDescriptor::inTaskWithOptions (
++      kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
++      static_cast<IOOptionBits> (kIOMemoryMapperNone), bytes, 4096);
++    if (tables) {l1 = static_cast<uint64_t *> (tables->getBytesNoCopy ()); pa = tables->getPhysicalSegment (0, nullptr, kIOMemoryMapperNone);}
++  }
++  if (!l1 || !pa || !gDpuLock) {native_ufs_dpu_state = 0xdead0002U; return;}
++  uint64_t *l2 = l1 + 512;
+   bzero (l1, bytes);
+   // Normal non-cacheable (attribute 0 = 0x44), not shareable, access flag, readable and writable at both privilege levels.
+   const uint64_t attrs = (1ULL << 10) | (1ULL << 6);
+   // i564: the first fetch faulted at once with FSYNR0 level 0, so the walk may start at level 0 although T0SZ 32 means level 1. One table
+   // serves every level: [0] points back at itself (level 0 -> level 1, level 1 -> level 2 for the window), [2] and [3] are the 1 GiB
+   // blocks, [128 + t] the window's level 3 tables. The second page stays unused.
+-  (void) l2;
+-  l1[0] = pa | 3;
++  const uint32_t v = gDpuPipa ? pipa_dpu_variant : 0;
++  if (v & 8) {   // level 1: [0] the first GiB's level 2 table (the second page), [2]/[3] the 1 GiB blocks; level 2: the window's level 3 tables
++    l1[0] = (pa + 4096) | 3;
++    for (uint32_t t = 0; t < kDpuSlots * kDpuSlotTables; ++t) l2[(kDpuWindow >> 21) + t] = (pa + (2 + t) * 4096ULL) | 3;
++  } else {
++    l1[0] = pa | 3;
++    for (uint32_t t = 0; t < kDpuSlots * kDpuSlotTables; ++t) l1[(kDpuWindow >> 21) + t] = (pa + (2 + t) * 4096ULL) | 3;
++  }
+   l1[2] = 0x80000000ULL | attrs | 1;
+   l1[3] = 0xc0000000ULL | attrs | 1;
+-  for (uint32_t t = 0; t < kDpuSlots * kDpuSlotTables; ++t) l1[(kDpuWindow >> 21) + t] = (pa + (2 + t) * 4096ULL) | 3;
+   dpuClean (l1, bytes);
+   const uint32_t old[5] = {read32 (cb, 0x20), read32 (cb, 0x24), read32 (cb, 0x10), read32 (cb, 0x30), read32 (cb, 0x38)};
+   gDpuLiveCb = cb;
+   write32 (cb, 0x20, static_cast<uint32_t> (pa)); write32 (cb, 0x24, static_cast<uint32_t> (pa >> 32));
+-  write32 (cb, 0x10, 5);                              // TCR2: 48-bit output
+-  write32 (cb, 0x30, 32U | (1U << 23));               // T0SZ 32, non-cacheable walks, 4 KiB granule, no TTBR1
++  write32 (cb, 0x10, (v & 1) ? 5U | (7U << 15) : 5U);   // TCR2: 48-bit output (pipa: SEP 7, see pipa_dpu_variant)
++  // T0SZ 32, 4 KiB granule, no TTBR1; walks non-cacheable, or (pipa variant bit 2) write-back inner-shareable as Linux io-pgtable sets them
++  write32 (cb, 0x30, 32U | (1U << 23) | ((v & 4) ? (1U << 8) | (1U << 10) | (3U << 12) : 0U));
+   write32 (cb, 0x38, 0x44);                           // MAIR attribute 0: normal non-cacheable
+   __asm__ volatile ("dsb sy" ::: "memory");
+   volatile uint32_t *c = native_ufs_dpu_check;
+   c[0] = read32 (cb, 0x20); c[1] = read32 (cb, 0x30); c[2] = read32 (cb, 0x58);
++  // perf58: what the bank holds of the upper TTBR half and TCR2, the SMMU's output size (IDR2), and the table's address.
++  native_ufs_dpu_smmu[18] = read32 (cb, 0x24); native_ufs_dpu_smmu[19] = read32 (cb, 0x10); native_ufs_dpu_smmu[20] = read32 (smmu, 0x28);
++  native_ufs_dpu_smmu[21] = static_cast<uint32_t> (pa); native_ufs_dpu_smmu[22] = static_cast<uint32_t> (pa >> 32);
+   const auto undo = [&] (uint32_t why) {
+     write32 (cb, 0x0, oldSctlr);
+     __asm__ volatile ("dsb sy; isb" ::: "memory");
+@@ -369,7 +405,8 @@ static void dpuEnable (uintptr_t smmu, uintptr_t cb, uint32_t bank, uint32_t old
+   };
+   if (c[0] != static_cast<uint32_t> (pa) || c[1] != (32U | (1U << 23))) {undo (0xdead0003U); return;}   // the bank ignores our writes
+   if (!dpuTlbFlush (cb)) {undo (0xdead0004U); return;}
+-  write32 (cb, 0x0, 1U | (1U << 5) | (1U << 6));      // SCTLR: M, CFRE, CFIE; a fault terminates instead of stalling the display
++  // SCTLR: M, CFRE, CFIE; a fault terminates instead of stalling the display (pipa variant bit 1: also AFE and TRE, as Linux arm-smmu)
++  write32 (cb, 0x0, 1U | (1U << 5) | (1U << 6) | ((v & 2) ? (1U << 2) | (1U << 1) : 0U));
+   __asm__ volatile ("dsb sy; isb" ::: "memory");
+   // No check translation here (i563: IDR0 bit 26 ATOSNS, the SMMU has no ATOS), so watch the display's own fetches for 50 ms (6 frames
+   // at 120 Hz) and turn translation off again at the first fault.
+@@ -1106,7 +1143,9 @@ static bool hostBringUp (const char **why)
+     static_cast<IOOptionBits> (kIOMemoryMapperNone),
+     kDmaBytes, 4096);
+   gHost.lock = IOLockAlloc ();
+-  if (!gHost.dma || !gHost.lock) {
++  gQueueLock = IORWLockAlloc ();
++  gSlotLock = IOLockAlloc ();
++  if (!gHost.dma || !gHost.lock || !gQueueLock || !gSlotLock) {
+     *why = "dma buffer";
+     return false;
+   }
+@@ -1410,6 +1449,18 @@ extern "C" int native_ufs_store_read (uint64_t rel, uint32_t blocks, void *dst)
+   return 1;
+ }
+ 
++// RamBlock's vectored read (UniXNU main, 2026-12): several runs of the store window. Done one after the other here; the layout is
++// RamBlock's NativeUfsStoreRun. 1 when every run was read.
++struct NativeUfsStoreRun { uint64_t rel; uint32_t blocks; void *dst; };
++extern "C" int native_ufs_store_readv (const NativeUfsStoreRun *runs, uint32_t count)
++{
++  if (!runs || !count) return 0;
++  for (uint32_t i = 0; i < count; i++) {
++    if (!native_ufs_store_read (runs[i].rel, runs[i].blocks, runs[i].dst)) return 0;
++  }
++  return 1;
++}
++
+ extern "C" int native_ufs_store_write (uint64_t rel, uint32_t blocks, const void *src)
+ {
+   if (storeMode () != 2 || !gStoreRegionBlocks || !src || !blocks || rel >= gStoreRegionBlocks ||
+@@ -1473,6 +1524,52 @@ extern "C" uint32_t native_ufs_dpu_map (unsigned slot, const uint64_t *pages, un
+   return synced ? kDpuWindow + slot * kDpuSlotBytes : 0;
+ }
+ 
++// pipa: the display bank's stage 1 at run time (kern.pipa_direct, package/PipaProf.c), after the desktop is up, instead of at UFS bring-up
++// (sheng-dpu-scanout). The same checks and table as above; the display's stream is 0x820 (sm8250.dtsi mdss iommus = <&apps_smmu 0x820 0x402>;
++// the reference port read SMR 0x84020820, S2CR translation, bank 4, SCTLR.M 0 on the tablet). Pipa's firmware frame buffer at 0x9c000000
++// lies in the 0x80000000 identity block, so the boot picture keeps showing. Returns native_ufs_dpu_state.
++static uint32_t dpuFail (uint32_t why) {native_ufs_dpu_state = why; return why;}
++extern "C" uint32_t pipa_dpu_enable (void)
++{
++  // Translated is 0x8000xxxx (the bank); 0xdead.... is a refusal, which may be retried (each attempt undoes itself at a fault).
++  if ((native_ufs_dpu_state >> 16) == 0x8000) return native_ufs_dpu_state;
++  if (!gHost.smmu) return dpuFail (0xdead0010U);
++  const uintptr_t s = gHost.smmu;
++  const uint32_t idr0 = read32 (s, 0x20), idr1 = read32 (s, 0x24);
++  const unsigned groups = (idr0 & 255) > 128 ? 128 : (idr0 & 255), banks = idr1 & 255;
++  const unsigned pages = 1U << (((idr1 >> 28) & 7) + 1);
++  if ((pages + banks) * 4096ULL > APPS_SMMU_SIZE) return dpuFail (0xdead0011U);
++  native_ufs_dpu_smmu[1] = read32 (s, 0x0); native_ufs_dpu_smmu[2] = idr0; native_ufs_dpu_smmu[3] = idr1;
++  for (unsigned i = 0; i < groups; ++i) {
++    const uint32_t smr = read32 (s, 0x800 + 4 * i);
++    if (!(smr & 0x80000000U)) continue;
++    const uint32_t mask = (smr >> 16) & 0x7fff;
++    if ((smr ^ 0x820U) & 0x7fff & ~mask) continue;
++    const uint32_t s2cr = read32 (s, 0xc00 + 4 * i), bank = s2cr & 255;
++    if (bank >= banks) return dpuFail (0xdead0012U);
++    const uintptr_t cb = s + (pages + bank) * 4096;
++    const uint32_t cbar = read32 (s, 0x1000 + 4 * bank), sctlr = read32 (cb, 0x0);
++    volatile uint32_t *r = &native_ufs_dpu_smmu[4];
++    r[0] = i | (bank << 16); r[1] = smr; r[2] = s2cr; r[3] = cbar; r[4] = read32 (s, 0x1800 + 4 * bank); r[5] = sctlr;
++    r[6] = read32 (cb, 0x20); r[7] = read32 (cb, 0x24); r[8] = read32 (cb, 0x30);
++    if (((s2cr >> 16) & 3) != 0 || (sctlr & 1) || ((cbar >> 16) & 3) != 1) return dpuFail (0xdead0001U);
++    // perf56 (2026-12-11): the first try faulted within 50 ms (0xdead0005). dpuEnable writes long-descriptor AArch64 tables but never
++    // CBA2R, and the bank's VA64 bit (r[4] bit 0) is the firmware's; set it for the attempt and put it back if the attempt fails.
++    const uint32_t cba2r = r[4];
++    if (!(cba2r & 1)) {write32 (s, 0x1800 + 4 * bank, cba2r | 1); __asm__ volatile ("dsb sy" ::: "memory");}
++    r[13] = read32 (s, 0x1800 + 4 * bank);
++    // perf57 faulted at level 0 on 0x9ce85000 (identity-mapped) with its table at 0x1_5a68_0000: the walker probably never saw the
++    // table's upper address half. The tables now sit in the display carve-out's unused tail, below 4 GiB (pipaPkg MemoryMapLib.c:
++    // "Display Reserved" 0x9C000000 + 0x2400000; the 1800 x 2880 x 4 frame buffer ends at 0x9D3C6800).
++    gDpuPipa = true;
++    gDpuFixedPa = (pipa_dpu_variant & 16) ? 0 : 0x9E000000ULL;
++    dpuEnable (s, cb, bank, sctlr);
++    if ((native_ufs_dpu_state >> 16) != 0x8000 && !(cba2r & 1)) {write32 (s, 0x1800 + 4 * bank, cba2r); __asm__ volatile ("dsb sy" ::: "memory");}
++    return native_ufs_dpu_state;
++  }
++  return dpuFail (0xdead0013U);
++}
++
+ extern "C" int native_ufs_part_find (const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks)
+ {
+   if (!gHost.ready || !name || !lun || !first || !blocks) return 0;
+@@ -1526,6 +1623,105 @@ extern "C" int native_ufs_part_read (uint32_t lun, uint64_t lba, uint32_t blocks
+   return 1;
+ }
+ 
++// ---- pipa: the running boot slot's "successful" flag (SlotMark.h) ---------------------------------------------------
++// The one write outside LUN 0. It can reach only the two GPT copies of the LUN that holds boot_a/boot_b, and SlotMark.h lets
++// nothing but that flag and the CRCs over it change. Nothing calls it by itself: kern.pipa_slot_mark does (package/PipaProf.c).
++struct SlotUfs { uint8_t lun; uint64_t last; };
++
++static int slotRead (void *ctx, uint64_t lba, uint32_t blocks, void *dst)
++{
++  return hostRead4k (static_cast<SlotUfs *> (ctx)->lun, lba, blocks, dst) == kIOReturnSuccess ? 0 : 1;
++}
++
++static int slotWrite (void *ctx, uint64_t lba, uint32_t blocks, const void *src)
++{
++  const SlotUfs *u = static_cast<const SlotUfs *> (ctx);
++  if (!gHost.ready || !u->lun || blocks != SLOT_IMAGE_BLOCKS || (lba != 1 && lba != u->last - SLOT_ENTRY_BLOCKS)) return 1;
++  hostLock ();
++  gRootDiagnostic.lba = lba;
++  memcpy (gHost.virt + kDataOffset, src, SLOT_IMAGE_BYTES);
++  // WRITE(10) with forced unit access, then SYNCHRONIZE CACHE(10): on the medium before the other copy is touched.
++  uint8_t cdb[10] = { 0x2a, 0x08, uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba), 0, 0,
++                      uint8_t (blocks), 0 };
++  uint32_t scsi = 0;
++  IOReturn status = hostScsiDir (u->lun, cdb, 10, 1, SLOT_IMAGE_BYTES, 5000000, &scsi);
++  if (status == kIOReturnSuccess) {
++    uint8_t sync[10] = { 0x35 };
++    status = hostScsiDir (u->lun, sync, 10, 0, 0, 10000000, &scsi);
++  }
++  hostUnlock ();
++  return status == kIOReturnSuccess ? 0 : 1;
++}
++
++// The LUN's last LBA from READ CAPACITY(10); 0 unless it answers with 4096-byte blocks.
++static uint64_t slotCapacity (uint8_t lun)
++{
++  uint8_t cdb[10] = { 0x25 };
++  uint32_t scsi = 0;
++  uint64_t last = 0;
++  hostLock ();
++  if (hostScsi (lun, cdb, 10, true, 8, 1000000, &scsi) == kIOReturnSuccess && loadBe32 (gHost.virt + kDataOffset + 4) == SLOT_BLOCK)
++    last = loadBe32 (gHost.virt + kDataOffset);
++  hostUnlock ();
++  return last;
++}
++
++// op 0: report what is there and what marking would change (never writes); 1: set the flag; 2: as 0, and copy both GPT copies
++// as they are (primary then backup, SLOT_IMAGE_BYTES each) into raw. Returns enum slot_result, or -1 when it could not run.
++extern "C" int native_ufs_slot (int op, char *report, unsigned cap, uint8_t *raw)
++{
++  static uint32_t busy = 0;
++  if (!gHost.ready || op < 0 || op > 2 || !report || cap < 1024 || (op == 2 && !raw)) return -1;
++  if (__atomic_exchange_n (&busy, 1U, __ATOMIC_ACQUIRE)) return -1;
++  int result = -1;
++  SlotUfs u = { 0, 0 };
++  uint32_t lun = 0;
++  uint64_t first = 0, blocks = 0;
++  slot_state *s = static_cast<slot_state *> (IOMalloc (sizeof (slot_state)));
++  report[0] = 0;
++  if (s && native_ufs_part_find ("boot_b", &lun, &first, &blocks) && lun && lun <= 5) {
++    u.lun = static_cast<uint8_t> (lun);
++    u.last = slotCapacity (u.lun);
++    const slot_io io = { slotRead, slotWrite, &u };
++    if (u.last) {
++      result = op == 1 ? slot_mark (&io, u.last, s) : slot_load (&io, u.last, s);
++      size_t n = static_cast<size_t> (snprintf (report, cap, "lun %u last %llu entries %u\n", lun,
++                                                static_cast<unsigned long long> (u.last), s->count));
++      for (int k = 0; k < 2 && n < cap; ++k) {
++        const uint8_t b = s->slot[k].bits;
++        if (!s->slot[k].found) continue;
++        n += static_cast<size_t> (snprintf (report + n, cap - n,
++                                            "boot_%c entry %u priority %u active %u retries %u successful %u unbootable %u\n", 'a' + k,
++                                            s->slot[k].index, b & 3, (b >> 2) & 1, (b >> 3) & 7, (b >> 6) & 1, (b >> 7) & 1));
++      }
++      if (n < cap) n += static_cast<size_t> (snprintf (report + n, cap - n, "result: %s\n", slot_result_text (result)));
++      if (op != 1 && result == SLOT_NEEDED) {
++        const int planned = slot_plan (s);
++        if (planned != SLOT_NEEDED) result = planned;
++        if (n < cap) n += static_cast<size_t> (snprintf (report + n, cap - n, "plan: %s\n", slot_result_text (planned)));
++        for (int copy = 0; copy < 2 && planned == SLOT_NEEDED; ++copy) {
++          const uint8_t *was = copy ? s->backup : s->primary, *now = copy ? s->new_backup : s->new_primary;
++          const uint64_t at = copy ? u.last - SLOT_ENTRY_BLOCKS : 1;
++          for (uint32_t i = 0; i < SLOT_IMAGE_BYTES && n < cap; ++i)
++            if (was[i] != now[i])
++              n += static_cast<size_t> (snprintf (report + n, cap - n, "  %s LBA %llu byte %u: %02x -> %02x\n", copy ? "backup" : "primary",
++                                                  static_cast<unsigned long long> (at + i / SLOT_BLOCK), i % SLOT_BLOCK, was[i], now[i]));
++        }
++      }
++      if (op == 2) {
++        if (result == SLOT_E_READ) result = -1;
++        else {
++          memcpy (raw, s->primary, SLOT_IMAGE_BYTES);
++          memcpy (raw + SLOT_IMAGE_BYTES, s->backup, SLOT_IMAGE_BYTES);
++        }
++      }
++    }
++  }
++  if (s) IOFree (s, sizeof (slot_state));
++  __atomic_store_n (&busy, 0U, __ATOMIC_RELEASE);
++  return result;
++}
++
+ // The fault registers of the endpoint's stream: global fault status and syndrome, then the context bank's FSR, FAR (low, high) and FSYNR0.
+ extern "C" int native_ufs_extra_fault (uint32_t *out)
+ {
+@@ -2037,7 +2233,22 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
+   IOLockLock (windowLock);
+   noteReader (count);
+   IOLockUnlock (windowLock);
+-  UfsWindowResult outcome = ufsReadWindow (operations, absolute, bytes, block, count, bounce);
++  // With several read slots on, an unchecked window needs neither its lock nor its bounce buffer, so requests run side by side.
++  bool unchecked = true;
++#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
++  unchecked = !verified.hashes;
++#endif
++  UfsWindowResult outcome = { kIOReturnSuccess, 0 };
++  if (unchecked && slotsOn () && queueReadWindow (absolute, block, count,
++        [buffer] (uint64_t at, const uint8_t *from, uint64_t n) {
++          const uint64_t copied = buffer->writeBytes (at, from, n);
++          if (copied == n) __atomic_fetch_add (&native_ufs_block_reads, 1, __ATOMIC_RELAXED);
++          return copied;
++        }, &outcome.status, &outcome.done)) {
++    if (boot_progress_poll) boot_progress_poll ();
++  } else {
++    outcome = ufsReadWindow (operations, absolute, bytes, block, count, bounce);
++  }
+   IOReturn result = outcome.status;
+   uint64_t done = outcome.done;
+   if (result != kIOReturnSuccess) {
+@@ -2274,6 +2485,22 @@ static void mediaReportThread (void *, wait_result_t)
+ }
+ #endif
+ 
++// Several reads at once from startup: 8, or pipa-ufs-slots=N (0..8; 0 reads one at a time). kern.pipa_ufs_slots changes it
++// later. A default here rather than a boot argument in the image: its argument string has no room left.
++extern "C" int native_ufs_read_slots (unsigned count);
++#if !defined(NATIVE_UFS_PROBE_ONLY)
++static bool readSlotsFromBootArg (bool started)
++{
++  unsigned slots = 8;
++  PE_parse_boot_argn ("pipa-ufs-slots", &slots, sizeof (slots));
++  if (started && slots) {
++    if (native_ufs_read_slots (slots)) IOLog ("NativeUfs: %u read slots refused, reads stay one at a time\n", slots);
++    else IOLog ("NativeUfs: reading with %u slots\n", slots);
++  }
++  return started;
++}
++#endif
++
+ bool NativeUfs::start (IOService *provider)
+ {
+   unsigned probe = 0, rootMode = 0, rootNoVerify = 0;
+@@ -2429,10 +2656,10 @@ bool NativeUfs::start (IOService *provider)
+     return true;
+   }
+   if (rootNoVerify && !probe) {
+-    return startRootUnverified (provider);
++    return readSlotsFromBootArg (startRootUnverified (provider));
+   }
+   if (rootMode && !probe) {
+-    return startRoot (provider);
++    return readSlotsFromBootArg (startRoot (provider));
+   }
+ #endif
+   return false;
+@@ -2622,3 +2849,99 @@ void NativeUfs::stop (IOService *provider)
+   fMap.reset ();
+   IOService::stop (provider);
+ }
++
++// ---- pipa diagnostic: what the UFS link runs at (kern.pipa_ufs_link, package/PipaProf.c) -------------------------------
++// Reads UniPro attributes with UIC DME_GET (host) and DME_PEER_GET (device), UFSHCI registers 0x90-0x9c. Sets nothing.
++static bool linkAttribute (uint32_t command, uint32_t attribute, uint32_t *value, uint32_t *code)
++{
++  uint64_t deadline;
++  *value = 0;
++  *code = 0xff;
++  if (!(read32 (gHost.hc, 0x30) & 8)) return false;       // HCS.UCRDY
++  hostWrite (0x20, 0x400);                                // IS.UCCS, write one to clear
++  hostWrite (0x94, attribute << 16);
++  hostWrite (0x98, 0);
++  hostWrite (0x9c, 0);
++  hostWrite (0x90, command);
++  clock_interval_to_deadline (500, kMillisecondScale, &deadline);
++  while (!(read32 (gHost.hc, 0x20) & 0x400)) {
++    if (mach_absolute_time () >= deadline) return false;
++    IODelay (10);
++  }
++  hostWrite (0x20, 0x400);
++  *code = read32 (gHost.hc, 0x98) & 0xff;
++  *value = read32 (gHost.hc, 0x9c);
++  return true;
++}
++
++extern "C" int native_ufs_link (char *report, unsigned cap)
++{
++  static const struct { uint32_t command, attribute; const char *name; } wanted[] = {
++    { 1, 0x1568, "tx_gear" },        { 1, 0x1583, "rx_gear" },        { 1, 0x1560, "tx_lanes" },
++    { 1, 0x1580, "rx_lanes" },       { 1, 0x1561, "tx_connected" },   { 1, 0x1581, "rx_connected" },
++    { 1, 0x156a, "rate_series" },    { 1, 0x1571, "power_mode" },     { 1, 0x1587, "host_max_rx_hs_gear" },
++    { 1, 0x1540, "host_rx_avail" },  { 3, 0x1587, "device_max_rx_hs_gear" }, { 3, 0x1540, "device_rx_avail" },
++  };
++  if (!gHost.ready || !report || cap < 1024) return -1;
++  hostLock ();
++  // One READ CAPACITY first, so that an auto-hibernated link is awake for the queries.
++  uint8_t cdb[10] = { 0x25 };
++  uint32_t scsi = 0;
++  (void) hostScsi (0, cdb, 10, true, 8, 1000000, &scsi);
++  int used = snprintf (report, cap, "cap=%08x ver=%08x ahit=%08x hcs=%08x\n", read32 (gHost.hc, 0x00),
++                       read32 (gHost.hc, 0x08), read32 (gHost.hc, 0x18), read32 (gHost.hc, 0x30));
++  for (unsigned i = 0; i < sizeof (wanted) / sizeof (wanted[0]) && used > 0 && unsigned (used) < cap; i++) {
++    uint32_t value = 0, code = 0;
++    if (!linkAttribute (wanted[i].command, wanted[i].attribute, &value, &code)) {
++      used += snprintf (report + used, cap - used, "%s: no answer, stopped\n", wanted[i].name);
++      break;
++    }
++    used += snprintf (report + used, cap - used, "%s=%u (0x%x) code=%u\n", wanted[i].name, value, value, code);
++  }
++  hostUnlock ();
++  return 0;
++}
++
++// ---- pipa: how many reads run at once (kern.pipa_ufs_slots, package/PipaProf.c; RootReadQueue.h) -----------------------
++static IOBufferMemoryDescriptor *gReadSlotMemory[kReadSlots];   // never released: the controller may hold them
++
++// count 0..kReadSlots; memory for a slot is allocated the first time it is wanted and kept. 0 = done.
++extern "C" int native_ufs_read_slots (unsigned count)
++{
++  static uint32_t busy = 0;
++  if (!gHost.ready || count > kReadSlots) return -1;
++  if (count && readEntry (count - 1) > (read32 (gHost.hc, 0x00) & 0x1f)) return -1;       // CAP.NUTRS
++  if (__atomic_exchange_n (&busy, 1U, __ATOMIC_ACQUIRE)) return -1;
++  int result = 0;
++  for (unsigned k = 0; k < count && !result; k++) {
++    if (gReadSlot[k].virt) continue;
++    IOBufferMemoryDescriptor *memory = IOBufferMemoryDescriptor::inTaskWithOptions (
++      kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
++      static_cast<IOOptionBits> (kIOMemoryMapperNone), kReadBytes, 4096);
++    IOByteCount contiguous = 0;
++    uint64_t phys = memory ? memory->getPhysicalSegment (0, &contiguous, kIOMemoryMapperNone) : 0;
++    uint8_t *virt = memory ? static_cast<uint8_t *> (memory->getBytesNoCopy ()) : nullptr;
++    // The same bounds the first buffer was held to: contiguous, page aligned, reachable through the pass-through stream.
++    if (!virt || !phys || (phys & 4095) || contiguous < kReadBytes || phys + kReadBytes > (1ULL << 36) ||
++        (!(read32 (gHost.hc, 0x00) & 0x01000000) && phys + kReadBytes > 0x100000000ULL)) {
++      if (memory) memory->release ();
++      result = -1;
++      break;
++    }
++    bzero (virt, kReadBytes);
++    cacheCivac (virt, kReadBytes);
++    gReadSlotMemory[k] = memory;
++    gReadSlot[k] = { virt, phys };
++  }
++  if (!result) slotLimit (count);
++  __atomic_store_n (&busy, 0U, __ATOMIC_RELEASE);
++  return result;
++}
++
++extern "C" void native_ufs_read_stats (unsigned *limit, unsigned long long *reads, unsigned long long *retried, unsigned *most)
++{
++  *limit = __atomic_load_n (&gSlotLimit, __ATOMIC_RELAXED);
++  *reads = __atomic_load_n (&gSlotCount.reads, __ATOMIC_RELAXED);
++  *retried = __atomic_load_n (&gSlotCount.retried, __ATOMIC_RELAXED);
++  *most = __atomic_load_n (&gSlotCount.most, __ATOMIC_RELAXED);
++}
+diff --git a/RootCommands.h b/RootCommands.h
+index 996304d..dd70466 100644
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -159,7 +159,7 @@ static IOReturn hostNop (void)
+ }
+ 
+ // Run a SCSI command. direction 0: no data, 1: host -> device from the DMA data area (already filled by the caller), 2: device
+-// -> host into the DMA data area. Callers other than hostWrite4k never pass direction 1.
++// -> host into the DMA data area. Only hostWrite4k and slotWrite (NativeUfs.cpp) pass direction 1.
+ static IOReturn hostScsiDir (uint8_t lun, const uint8_t *cdb, unsigned cdbLength, unsigned direction, uint32_t dataBytes,
+                              uint32_t timeoutUs, uint32_t *scsiStatus)
+ {
+@@ -237,13 +237,17 @@ static IOReturn hostQueryRead (uint8_t opcode, uint8_t idn, uint32_t *value)
+   return kIOReturnSuccess;
+ }
+ 
++#include "RootReadQueue.h"
++
+ // Read `blocks` (<= kDataMax / 4096) 4096-byte blocks of LUN `lun` starting at `lba` into dst.
+ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
+ {
+   if (!gHost.ready || !dst || !blocks || blocks > kDataMax / 4096 || lba > 0xffffffffULL - (blocks - 1)) {
+     return kIOReturnBadArgument;
+   }
+-  IOLockLock (gHost.lock);
++  IOReturn queued;
++  if (queueRead (lun, lba, blocks, [dst, blocks] (const uint8_t *data) { memcpy (dst, data, blocks * 4096U); }, &queued)) return queued;
++  hostLock ();
+   gRootDiagnostic.lba = lba;
+   uint8_t cdb[10] = { 0x28, 0, uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
+                       0, uint8_t (blocks >> 8), uint8_t (blocks), 0 };
+@@ -252,7 +256,7 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
+   if (status == kIOReturnSuccess) {
+     memcpy (dst, gHost.virt + kDataOffset, blocks * 4096U);
+   }
+-  IOLockUnlock (gHost.lock);
++  hostUnlock ();
+   return status;
+ }
+ 
+@@ -295,14 +299,14 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
+   if (!gHost.ready || !src || !blocks || blocks > kDataMax / 4096 || lun != 0 || !hostInWindow (lba, blocks)) {
+     return kIOReturnBadArgument;
+   }
+-  IOLockLock (gHost.lock);
++  hostLock ();
+   gRootDiagnostic.lba = lba;
+   memcpy (gHost.virt + kDataOffset, src, blocks * 4096U);
+   uint8_t cdb[10] = { 0x2a, uint8_t (fua ? 0x08 : 0), uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
+                       0, uint8_t (blocks >> 8), uint8_t (blocks), 0 };
+   uint32_t scsi = 0;
+   IOReturn status = hostScsiDir (0, cdb, 10, 1, blocks * 4096U, 2000000, &scsi);
+-  IOLockUnlock (gHost.lock);
++  hostUnlock ();
+   return status;
+ }
+ 
+@@ -310,11 +314,11 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
+ static IOReturn hostSyncCache (void)
+ {
+   if (!gHost.ready || (!gStoreOpen && !gLogOpen)) return kIOReturnNotReady;
+-  IOLockLock (gHost.lock);
++  hostLock ();
+   uint8_t cdb[10] = { 0x35 };
+   uint32_t scsi = 0;
+   IOReturn status = hostScsiDir (0, cdb, 10, 0, 0, 10000000, &scsi);
+-  IOLockUnlock (gHost.lock);
++  hostUnlock ();
+   return status;
+ }
+ 
+diff --git a/RootReadQueue.h b/RootReadQueue.h
+new file mode 100644
+index 0000000..9cc4514
+--- /dev/null
++++ b/RootReadQueue.h
+@@ -0,0 +1,195 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++// Several READ(10) commands at once. When on (kern.pipa_ufs_slots), reads use request-list entries 2, 4, ... 16,
++// each with its own command and data memory. Everything else (writes, cache flush, queries) keeps using entry 0 as before.
++//
++//  - A read holds gQueueLock shared from before its doorbell until the controller is done with its memory.
++//  - Everything else takes it exclusively (hostLock), so entry 0 still runs with no other request outstanding.
++//  - Descriptors are 32 bytes and cache lines 64: taking every second entry means no two requests share a line, so cleaning one
++//    can never write an old line over a status the controller is writing for another.
++//
++// Shared with the host harness (tests/RootReadQueue.cpp). Uses gHost, read32, hostWrite, cacheCivac, cacheInvalidate,
++// recordTransport and RootTransportLayout.h from the includer.
++static constexpr unsigned kReadSlots = 8;
++static constexpr uint32_t kReadData = 4096, kReadBytes = kReadData + kDataMax;   // a slot: command UPIU page, then data
++static constexpr unsigned readEntry (unsigned slot) { return 2 * (slot + 1); }
++
++struct ReadSlot { uint8_t *virt; uint64_t phys; };
++static ReadSlot gReadSlot[kReadSlots];
++static IORWLock *gQueueLock;
++static IOLock *gSlotLock;
++static uint32_t gSlotLimit = 0;                    // 0: reads go one at a time through entry 0
++static uint32_t gSlotBusy = 0;
++static struct { uint64_t reads, retried; uint32_t inFlight, most; } gSlotCount;
++
++static void hostLock (void) { IORWLockWrite (gQueueLock); IOLockLock (gHost.lock); }
++static void hostUnlock (void) { IOLockUnlock (gHost.lock); IORWLockUnlock (gQueueLock); }
++
++static void slotLimit (uint32_t limit)
++{
++  IOLockLock (gSlotLock);
++  __atomic_store_n (&gSlotLimit, limit > kReadSlots ? kReadSlots : limit, __ATOMIC_RELAXED);
++  gSlotCount.most = 0;
++  IOLockWakeup (gSlotLock, &gSlotBusy, false);
++  IOLockUnlock (gSlotLock);
++}
++
++static bool slotsOn (void) { return __atomic_load_n (&gSlotLimit, __ATOMIC_RELAXED) != 0; }
++
++// A free slot, waiting for one if all are in use; -1 when this path is off.
++static int slotTake (void)
++{
++  if (!slotsOn ()) return -1;
++  IOLockLock (gSlotLock);
++  for (;;) {
++    if (!gSlotLimit || gHost.poisoned) break;
++    for (unsigned k = 0; k < gSlotLimit; k++) {
++      if (gSlotBusy & (1U << k)) continue;
++      gSlotBusy |= 1U << k;
++      if (++gSlotCount.inFlight > gSlotCount.most) gSlotCount.most = gSlotCount.inFlight;
++      IOLockUnlock (gSlotLock);
++      return int (k);
++    }
++    IOLockSleep (gSlotLock, &gSlotBusy, THREAD_UNINT);
++  }
++  IOLockUnlock (gSlotLock);
++  return -1;
++}
++
++static void slotGive (unsigned slot)
++{
++  IOLockLock (gSlotLock);
++  gSlotBusy &= ~(1U << slot);
++  gSlotCount.inFlight--;
++  IOLockWakeup (gSlotLock, &gSlotBusy, !gHost.poisoned);   // after a failure every waiter must leave, not one
++  IOLockUnlock (gSlotLock);
++}
++
++struct ReadSlotPort {
++  unsigned entry;
++  uint64_t deadline;
++  uint32_t doorbell () { return (read32 (gHost.hc, 0x58) >> entry) & 1; }
++  uint32_t interrupt () { return read32 (gHost.hc, 0x20); }
++  uint32_t completedOcs () {
++    const uint8_t *utrd = gHost.virt + 32 * entry;
++    cacheInvalidate (utrd, 32);
++    return *reinterpret_cast<const volatile uint32_t *> (utrd + 8) & 0xff;
++  }
++  bool expired () { return mach_absolute_time () >= deadline; }
++  void delay () { IODelay (2); }
++};
++
++static IOReturn slotQuarantine (IOReturn result, uint32_t ocs)
++{
++  // As for entry 0: no cancel, reset or retry. The controller may still own memory, so nothing is reused.
++  gHost.poisoned = true;
++  gHost.ready = false;
++  return recordTransport (result, ocs);
++}
++
++// One READ(10) through the slot. kIOReturnSuccess: blocks * 4096 bytes are at gReadSlot[slot].virt + kReadData.
++// kIOReturnNotReady: nothing is wrong with the queue but the read was not done (the caller repeats it through entry 0, which
++// handles device status as it always has). Anything else: the transport is quarantined.
++static IOReturn slotCommand (unsigned slot, uint8_t lun, uint64_t lba, uint32_t blocks)
++{
++  const unsigned entry = readEntry (slot);
++  const uint32_t bit = 1U << entry, bytes = blocks * 4096U;
++  uint8_t *utrd = gHost.virt + 32 * entry, *ucd = gReadSlot[slot].virt;
++  const uint64_t ucdPhys = gReadSlot[slot].phys, dataPhys = ucdPhys + kReadData;
++
++  if (!gHost.ready || gHost.poisoned) return kIOReturnNotReady;
++  if ((read32 (gHost.hc, 0x58) & bit) || (read32 (gHost.hc, 0x20) & kUfsFatalStatus))
++    return slotQuarantine (kIOReturnIOError, 15);
++
++  uint32_t *words = reinterpret_cast<uint32_t *> (ucd);
++  for (unsigned i = 0; i < (kPrdtOffset + 16) / 4; i++) words[i] = 0;
++  ucd[0] = 0x01;                       // COMMAND UPIU
++  ucd[1] = 0x40;                       // data in
++  ucd[2] = lun;
++  ucd[3] = static_cast<uint8_t> (entry);                            // task tag: unique among what is outstanding
++  ucd[12] = uint8_t (bytes >> 24); ucd[13] = uint8_t (bytes >> 16); ucd[14] = uint8_t (bytes >> 8); ucd[15] = uint8_t (bytes);
++  const uint8_t cdb[10] = { 0x28, 0, uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
++                            0, uint8_t (blocks >> 8), uint8_t (blocks), 0 };
++  for (unsigned i = 0; i < 10; i++) ucd[16 + i] = cdb[i];
++  uint32_t *prd = reinterpret_cast<uint32_t *> (ucd + kPrdtOffset);
++  prd[0] = static_cast<uint32_t> (dataPhys);
++  prd[1] = static_cast<uint32_t> (dataPhys >> 32);
++  prd[2] = 0;
++  prd[3] = bytes - 1;
++
++  uint32_t *d = reinterpret_cast<uint32_t *> (utrd);
++  for (unsigned i = 0; i < 8; i++) d[i] = 0;
++  d[0] = 0x10000000U | (2U << 25);     // UFS storage command, device to host
++  d[2] = 0x0fU;                        // OCS: not written yet
++  d[4] = static_cast<uint32_t> (ucdPhys);
++  d[5] = static_cast<uint32_t> (ucdPhys >> 32);
++  d[6] = (512U >> 2) | ((kRspOffset >> 2) << 16);
++  d[7] = 1U | ((kPrdtOffset >> 2) << 16);
++
++  cacheCivac (utrd, 32);
++  cacheCivac (ucd, kReadData + bytes);
++  ReadSlotPort port = { entry, 0 };
++  clock_interval_to_deadline (1000000, kMicrosecondScale, &port.deadline);
++  hostWrite (0x58, bit);               // write-one-to-set: other entries are unaffected
++  UfsTransferPoll state;
++  const UfsTransferEnd end = pollUfsTransfer (port, state);
++  if (end != UfsTransferEnd::Completed)
++    return slotQuarantine (end == UfsTransferEnd::Timeout ? kIOReturnTimeout : kIOReturnIOError, state.ocs);
++  cacheInvalidate (ucd, kReadData + bytes);
++  if (state.ocs != 0) return kIOReturnNotReady;
++
++  const uint8_t *rsp = ucd + kRspOffset;
++  const unsigned length = (unsigned (rsp[10]) << 8) | rsp[11];
++  if (rsp[0] != 0x21 || rsp[3] != entry || rsp[2] != lun || rsp[8] || length > 512 - 32)
++    return slotQuarantine (kIOReturnIOError, state.ocs);
++  if (rsp[6] || rsp[7]) return kIOReturnNotReady;
++  const uint32_t residual = (uint32_t (rsp[12]) << 24) | (uint32_t (rsp[13]) << 16) | (uint32_t (rsp[14]) << 8) | rsp[15];
++  if ((rsp[1] & 0x60) || residual) return slotQuarantine (kIOReturnIOError, state.ocs);
++  return kIOReturnSuccess;
++}
++
++// Read up to kDataMax / 4096 blocks through a slot; sink(data) copies them out while the slot is still held. False: not done
++// here (path off, or a status that entry 0 should look at). True: *status is the result.
++template <class Sink>
++static bool queueRead (uint8_t lun, uint64_t lba, uint32_t blocks, Sink sink, IOReturn *status)
++{
++  const int slot = slotTake ();
++  if (slot < 0) return false;
++  IORWLockRead (gQueueLock);
++  const IOReturn result = slotCommand (unsigned (slot), lun, lba, blocks);
++  IORWLockUnlock (gQueueLock);
++  if (result == kIOReturnSuccess) sink (const_cast<const uint8_t *> (gReadSlot[slot].virt + kReadData));
++  slotGive (unsigned (slot));
++  __atomic_fetch_add (result == kIOReturnNotReady ? &gSlotCount.retried : &gSlotCount.reads, 1, __ATOMIC_RELAXED);
++  if (result == kIOReturnNotReady) return false;
++  *status = result;
++  return true;
++}
++
++// A window read (512-byte sectors on top of 4096-byte blocks, LUN 0) without the window's lock or bounce buffer; for windows
++// that are not integrity-checked only. copy(at, from, n) returns the bytes it took. False: repeat the whole request the old way.
++template <class Copy>
++static bool queueReadWindow (uint64_t absolute, uint64_t block, uint64_t count, Copy copy, IOReturn *status, uint64_t *done)
++{
++  const uint64_t start = absolute + block * 512;
++  uint64_t remaining = count * 512;
++  *status = kIOReturnSuccess;
++  *done = 0;
++  while (remaining) {
++    const uint64_t lba = (start + *done) / 4096, skip = (start + *done) % 4096;
++    uint64_t blocks = (skip + remaining + 4095) / 4096;
++    if (blocks > kDataMax / 4096) blocks = kDataMax / 4096;
++    if (lba > 0xffffffffULL - (blocks - 1)) return false;
++    uint64_t usable = blocks * 4096 - skip;
++    if (usable > remaining) usable = remaining;
++    uint64_t copied = 0;
++    const uint64_t at = *done;
++    if (!queueRead (0, lba, uint32_t (blocks), [&] (const uint8_t *data) { copied = copy (at, data + skip, usable); }, status))
++      return false;
++    if (*status != kIOReturnSuccess) return true;
++    if (copied != usable) { *status = kIOReturnIOError; if (copied < usable) *done += copied; return true; }
++    *done += usable;
++    remaining -= usable;
++  }
++  return true;
++}
+diff --git a/SlotMark.h b/SlotMark.h
+new file mode 100644
+index 0000000..f63530a
+--- /dev/null
++++ b/SlotMark.h
+@@ -0,0 +1,220 @@
++/* SPDX-License-Identifier: MIT */
++/* pipa: set the "successful" flag of the boot slot that is running, so that the boot loader stops counting down its retries.
++ *
++ * Source (Qualcomm ABL, QcomModulePkg, branch uefi.lnx.4.0.r1-rel, PartitionTableUpdate.h/.c): the flag is bit 54 of the GPT
++ * attributes of boot_a / boot_b; bit 50 active, bits 51-53 retries left, bit 55 unbootable. FindBootableSlot() counts the
++ * retries down on each start from storage while bit 54 is clear; `fastboot flash boot_x` clears it again.
++ *
++ * The GPT of that LUN also holds the boot loader, so this code is deliberately narrow: it changes that one bit and the two CRCs
++ * that cover it, in both copies, only when both copies are valid and agree. The backup is written and read back first, so one
++ * valid copy exists at every moment. Nothing is ever repaired: anything unexpected means "do nothing".
++ *
++ * Self-contained (no libc) so that the driver and the host test share it. */
++#ifndef PIPA_SLOT_MARK_H
++#define PIPA_SLOT_MARK_H
++
++#include <stdint.h>
++
++#define SLOT_BLOCK        4096u
++#define SLOT_ENTRY_BLOCKS 4u                        /* 128 entries of 128 bytes */
++#define SLOT_IMAGE_BLOCKS (1u + SLOT_ENTRY_BLOCKS)  /* one copy: header + entries */
++#define SLOT_IMAGE_BYTES  (SLOT_IMAGE_BLOCKS * SLOT_BLOCK)
++
++#define SLOT_ATTR_BYTE    6u      /* byte of the 64-bit attributes that holds bits 48..55 */
++#define SLOT_BIT_ACTIVE   0x04u   /* bit 50 */
++#define SLOT_BIT_SUCCESS  0x40u   /* bit 54 */
++#define SLOT_BIT_UNBOOT   0x80u   /* bit 55 */
++
++enum slot_result {
++  SLOT_NEEDED = 0,       /* the flag can and should be set */
++  SLOT_ALREADY,          /* set already */
++  SLOT_MARKED,           /* set now, and read back */
++  SLOT_E_READ,
++  SLOT_E_PRIMARY,        /* primary GPT not valid */
++  SLOT_E_BACKUP,         /* backup GPT not valid */
++  SLOT_E_DIFFER,         /* the two copies disagree */
++  SLOT_E_NO_BOOT,        /* not exactly one boot_a and one boot_b */
++  SLOT_E_NO_ACTIVE,      /* not exactly one active, bootable boot slot */
++  SLOT_E_NOT_STARTED,    /* all 7 retries left: this system was not started from that slot (RAM boot after a flash) */
++  SLOT_E_UNSAFE,         /* the new image would change something else: refused */
++  SLOT_E_WRITE_BACKUP,
++  SLOT_E_VERIFY_BACKUP,
++  SLOT_E_WRITE_PRIMARY,
++  SLOT_E_VERIFY_PRIMARY
++};
++
++static inline const char *slot_result_text(int r) {
++  static const char *const text[] = {"needed", "already marked", "marked", "read failed", "primary GPT invalid", "backup GPT invalid",
++    "GPT copies differ", "boot_a/boot_b not found once", "no single active slot", "not started from storage (7 retries left)",
++    "unsafe change refused", "backup write failed", "backup verify failed", "primary write failed", "primary verify failed"};
++  return r >= 0 && r < (int)(sizeof text / sizeof text[0]) ? text[r] : "?";
++}
++
++/* read and write return 0 on success; a write must be on the medium when it returns. */
++typedef struct slot_io {
++  int (*read)(void *ctx, uint64_t lba, uint32_t blocks, void *dst);
++  int (*write)(void *ctx, uint64_t lba, uint32_t blocks, const void *src);
++  void *ctx;
++} slot_io;
++
++typedef struct slot_attr {
++  uint32_t index;        /* entry number */
++  uint8_t  bits;         /* attribute bits 48..55 */
++  uint8_t  found;
++} slot_attr;
++
++typedef struct slot_state {
++  uint8_t  primary[SLOT_IMAGE_BYTES];   /* LBA 1: header, then entries */
++  uint8_t  backup[SLOT_IMAGE_BYTES];    /* last-4: entries, then the header at the last LBA */
++  uint8_t  new_primary[SLOT_IMAGE_BYTES];
++  uint8_t  new_backup[SLOT_IMAGE_BYTES];
++  uint8_t  check[SLOT_IMAGE_BYTES];
++  uint64_t last;                        /* last LBA of the LUN */
++  slot_attr slot[2];                    /* boot_a, boot_b */
++  int      active;                      /* 0 or 1, -1: none */
++  uint32_t count;
++} slot_state;
++
++static inline uint32_t slot_le32(const uint8_t *p) {
++  return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++}
++static inline uint64_t slot_le64(const uint8_t *p) { return slot_le32(p) | (uint64_t)slot_le32(p + 4) << 32; }
++static inline void slot_put32(uint8_t *p, uint32_t v) {
++  p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
++}
++static inline int slot_same(const uint8_t *a, const uint8_t *b, uint32_t n) {
++  for (uint32_t i = 0; i < n; ++i) if (a[i] != b[i]) return 0;
++  return 1;
++}
++static inline void slot_copy(uint8_t *d, const uint8_t *s, uint32_t n) { for (uint32_t i = 0; i < n; ++i) d[i] = s[i]; }
++
++/* GPT's CRC32 (IEEE, reflected). `skip` names four bytes that count as zero (the header's own CRC field), or ~0. */
++static inline uint32_t slot_crc32(const uint8_t *p, uint32_t n, uint32_t skip) {
++  uint32_t crc = 0xffffffffu;
++  for (uint32_t i = 0; i < n; ++i) {
++    crc ^= (skip != ~0u && i - skip < 4u) ? 0u : p[i];
++    for (int b = 0; b < 8; ++b) crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
++  }
++  return ~crc;
++}
++
++/* A header at `h` with its entry array at `entries`, expected to sit at LBA `my`, with the other copy at `other` and its
++ * entries at `entries_lba`. */
++static inline int slot_header_ok(const uint8_t *h, const uint8_t *entries, uint64_t my, uint64_t other, uint64_t entries_lba) {
++  static const uint8_t magic[8] = {'E', 'F', 'I', ' ', 'P', 'A', 'R', 'T'};
++  if (!slot_same(h, magic, 8)) return 0;
++  const uint32_t size = slot_le32(h + 12), count = slot_le32(h + 80), esize = slot_le32(h + 84);
++  if (size < 92u || size > SLOT_BLOCK || !count || count > 128u || esize != 128u) return 0;
++  if (slot_le64(h + 24) != my || slot_le64(h + 32) != other || slot_le64(h + 72) != entries_lba) return 0;
++  if (slot_crc32(h, size, 16u) != slot_le32(h + 16)) return 0;
++  return slot_crc32(entries, count * esize, ~0u) == slot_le32(h + 88);
++}
++
++static inline int slot_named(const uint8_t *entry, char letter) {
++  const char name[7] = {'b', 'o', 'o', 't', '_', letter, 0};
++  for (int i = 0; i < 7; ++i)
++    if (entry[56 + 2 * i] != (uint8_t)name[i] || entry[57 + 2 * i] != 0) return 0;
++  return 1;
++}
++
++/* Read both copies and decide. Never writes. `last` is the LUN's last LBA from READ CAPACITY. */
++static inline int slot_load(const slot_io *io, uint64_t last, slot_state *s) {
++  s->last = last;
++  s->active = -1;
++  s->count = 0;
++  for (int k = 0; k < 2; ++k) { s->slot[k].found = 0; s->slot[k].bits = 0; s->slot[k].index = 0; }
++  if (last < 64u) return SLOT_E_PRIMARY;
++  if (io->read(io->ctx, 1u, SLOT_IMAGE_BLOCKS, s->primary)) return SLOT_E_READ;
++  if (io->read(io->ctx, last - SLOT_ENTRY_BLOCKS, SLOT_IMAGE_BLOCKS, s->backup)) return SLOT_E_READ;
++  const uint8_t *ph = s->primary, *pe = s->primary + SLOT_BLOCK;
++  const uint8_t *be = s->backup, *bh = s->backup + SLOT_ENTRY_BLOCKS * SLOT_BLOCK;
++  if (!slot_header_ok(ph, pe, 1u, last, 2u)) return SLOT_E_PRIMARY;
++  if (!slot_header_ok(bh, be, last, 1u, last - SLOT_ENTRY_BLOCKS)) return SLOT_E_BACKUP;
++  s->count = slot_le32(ph + 80);
++  /* same usable range, disk GUID, entry count and size, and entries */
++  if (!slot_same(ph + 40, bh + 40, 32u) || !slot_same(ph + 80, bh + 80, 8u) || !slot_same(pe, be, s->count * 128u))
++    return SLOT_E_DIFFER;
++  int seen[2] = {0, 0};
++  for (uint32_t i = 0; i < s->count; ++i) {
++    const uint8_t *entry = pe + i * 128u;
++    for (int k = 0; k < 2; ++k)
++      if (slot_named(entry, (char)('a' + k))) {
++        ++seen[k];
++        s->slot[k].index = i;
++        s->slot[k].bits = entry[48 + SLOT_ATTR_BYTE];
++        s->slot[k].found = 1;
++      }
++  }
++  if (seen[0] != 1 || seen[1] != 1) return SLOT_E_NO_BOOT;
++  int active = -1, n = 0;
++  for (int k = 0; k < 2; ++k)
++    if ((s->slot[k].bits & SLOT_BIT_ACTIVE) && !(s->slot[k].bits & SLOT_BIT_UNBOOT)) { active = k; ++n; }
++  if (n != 1) return SLOT_E_NO_ACTIVE;
++  s->active = active;
++  if (s->slot[active].bits & SLOT_BIT_SUCCESS) return SLOT_ALREADY;
++  if (((s->slot[active].bits >> 3) & 7u) == 7u) return SLOT_E_NOT_STARTED;
++  return SLOT_NEEDED;
++}
++
++/* The only difference a write may make to a copy: the success bit of entry `index`, and the header's two CRC fields.
++ * `header` and `entries` are the offsets of those parts inside the copy. */
++static inline int slot_change_ok(const uint8_t *old, const uint8_t *now, uint32_t header, uint32_t entries, uint32_t index) {
++  const uint32_t at = entries + index * 128u + 48u + SLOT_ATTR_BYTE;
++  for (uint32_t i = 0; i < SLOT_IMAGE_BYTES; ++i) {
++    if (old[i] == now[i]) continue;
++    if (i == at && (uint8_t)(old[i] | SLOT_BIT_SUCCESS) == now[i]) continue;
++    if (i - (header + 16u) < 4u || i - (header + 88u) < 4u) continue;
++    return 0;
++  }
++  return 1;
++}
++
++static inline void slot_edit(uint8_t *image, uint32_t header, uint32_t entries, uint32_t index, uint32_t count) {
++  uint8_t *h = image + header;
++  image[entries + index * 128u + 48u + SLOT_ATTR_BYTE] |= SLOT_BIT_SUCCESS;
++  slot_put32(h + 88, slot_crc32(image + entries, count * 128u, ~0u));
++  slot_put32(h + 16, slot_crc32(h, slot_le32(h + 12), 16u));
++}
++
++/* After slot_load() said SLOT_NEEDED: build both new copies and check them. Never writes. */
++static inline int slot_plan(slot_state *s) {
++  const uint32_t index = s->slot[s->active].index, tail = SLOT_ENTRY_BLOCKS * SLOT_BLOCK;
++  slot_copy(s->new_primary, s->primary, SLOT_IMAGE_BYTES);
++  slot_copy(s->new_backup, s->backup, SLOT_IMAGE_BYTES);
++  slot_edit(s->new_primary, 0u, SLOT_BLOCK, index, s->count);
++  slot_edit(s->new_backup, tail, 0u, index, s->count);
++  if (!slot_change_ok(s->primary, s->new_primary, 0u, SLOT_BLOCK, index) ||
++      !slot_change_ok(s->backup, s->new_backup, tail, 0u, index) ||
++      !slot_header_ok(s->new_primary, s->new_primary + SLOT_BLOCK, 1u, s->last, 2u) ||
++      !slot_header_ok(s->new_backup + tail, s->new_backup, s->last, 1u, s->last - SLOT_ENTRY_BLOCKS))
++    return SLOT_E_UNSAFE;
++  return SLOT_NEEDED;
++}
++
++/* Load, decide, and set the flag. */
++static inline int slot_mark(const slot_io *io, uint64_t last, slot_state *s) {
++  int r = slot_load(io, last, s);
++  if (r != SLOT_NEEDED) return r;
++  r = slot_plan(s);
++  if (r != SLOT_NEEDED) return r;
++  if (io->write(io->ctx, last - SLOT_ENTRY_BLOCKS, SLOT_IMAGE_BLOCKS, s->new_backup)) return SLOT_E_WRITE_BACKUP;
++  if (io->read(io->ctx, last - SLOT_ENTRY_BLOCKS, SLOT_IMAGE_BLOCKS, s->check) ||
++      !slot_same(s->check, s->new_backup, SLOT_IMAGE_BYTES)) return SLOT_E_VERIFY_BACKUP;  /* primary still untouched */
++  /* The backup now holds the new table. Should the primary fail, try it again, and failing that put the old primary back:
++   * the system is still running here, and no tool can repair this table from outside (`fastboot flash partition:N` erases
++   * the whole LUN, boot loader included, before it writes the table). */
++  int failed = SLOT_E_WRITE_PRIMARY;
++  for (int attempt = 0; attempt < 3; ++attempt) {
++    if (io->write(io->ctx, 1u, SLOT_IMAGE_BLOCKS, s->new_primary)) { failed = SLOT_E_WRITE_PRIMARY; continue; }
++    if (io->read(io->ctx, 1u, SLOT_IMAGE_BLOCKS, s->check) || !slot_same(s->check, s->new_primary, SLOT_IMAGE_BYTES)) {
++      failed = SLOT_E_VERIFY_PRIMARY;
++      continue;
++    }
++    return SLOT_MARKED;
++  }
++  for (int attempt = 0; attempt < 3; ++attempt)
++    if (!io->write(io->ctx, 1u, SLOT_IMAGE_BLOCKS, s->primary)) break;
++  return failed;
++}
++
++#endif
+diff --git a/TransferPoll.h b/TransferPoll.h
+index 2f56e30..22e6a55 100644
+--- a/TransferPoll.h
++++ b/TransferPoll.h
+@@ -12,6 +12,9 @@ static UfsTransferEnd pollUfsTransfer(Port &port, UfsTransferPoll &state)
+ {
+   for (;;) {
+     ++state.polls;
++    // The clock is read first: a timeout is only declared for a command seen unfinished after its deadline. Asking the
++    // other way round, a thread suspended between the two (a sleep) would report a finished command as timed out.
++    const bool late = port.expired();
+     uint32_t doorbell = port.doorbell();
+     state.doorbellSeen |= doorbell;
+     state.interruptSeen |= port.interrupt();
+@@ -22,7 +25,7 @@ static UfsTransferEnd pollUfsTransfer(Port &port, UfsTransferPoll &state)
+       // Also allow a completion so fast that software never observes DB=1.
+       if (state.ocs != 15) return UfsTransferEnd::Completed;
+     }
+-    if (port.expired()) return UfsTransferEnd::Timeout;
++    if (late) return UfsTransferEnd::Timeout;
+     port.delay();
+   }
+ }
+diff --git a/tests/RootCommandsBridge.cpp b/tests/RootCommandsBridge.cpp
+index abfa239..44b215d 100644
+--- a/tests/RootCommandsBridge.cpp
++++ b/tests/RootCommandsBridge.cpp
+@@ -37,6 +37,13 @@ static uint64_t mach_absolute_time() { return callback(4,0,0,nullptr); }
+ static void IODelay(uint32_t us) { callback(5,0,us,nullptr); }
+ static void IOLockLock(void *) {}
+ static void IOLockUnlock(void *) {}
++using IORWLock = void; using IOLock = void;
++constexpr int THREAD_UNINT = 0;
++static void IORWLockRead(void *) {}
++static void IORWLockWrite(void *) {}
++static void IORWLockUnlock(void *) {}
++static void IOLockSleep(void *, void *, int) {}
++static void IOLockWakeup(void *, void *, bool) {}
+ static IOReturn recordTransport(IOReturn result,uint32_t ocs) {
+   gRootDiagnostic.result=result; gRootDiagnostic.ocs=ocs; return result;
+ }
+diff --git a/tests/RootReadQueue.cpp b/tests/RootReadQueue.cpp
+new file mode 100644
+index 0000000..f9f803c
+--- /dev/null
++++ b/tests/RootReadQueue.cpp
+@@ -0,0 +1,227 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// The production command code (RootCommands.h, RootReadQueue.h) with real threads against a fake controller that completes
++// requests in random order. Checks every byte read, that no cache maintenance touches the descriptor line of an outstanding
++// request, that entry 0 never runs beside a read, that reads do overlap, the fall-back to entry 0, and quarantine.
++//   clang++ -std=c++17 -g -fsanitize=address,undefined tests/RootReadQueue.cpp -o /tmp/q -pthread && /tmp/q
++#include <atomic>
++#include <cassert>
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <random>
++#include <shared_mutex>
++#include <thread>
++#include <vector>
++#include "../RootDiagnostics.h"
++#include "../TransferPoll.h"
++using IOReturn = uint32_t;
++constexpr IOReturn kIOReturnSuccess=0, kIOReturnError=0xe00002bc, kIOReturnBadArgument=0xe00002c2,
++  kIOReturnIOError=0xe00002ca, kIOReturnBusy=0xe00002d5, kIOReturnTimeout=0xe00002d6, kIOReturnNotReady=0xe00002d8;
++#include "../RootTransportLayout.h"
++constexpr unsigned kMicrosecondScale=1, kMillisecondScale=1000;
++static UfsRootDiagnostics gRootDiagnostic;
++
++struct IOLock { std::mutex m; std::condition_variable_any cv; };
++struct IORWLock { std::shared_mutex m; std::mutex gate; std::atomic<bool> write{false}; };
++constexpr int THREAD_UNINT = 0;
++static void IOLockLock(IOLock *l) { l->m.lock(); }
++static void IOLockUnlock(IOLock *l) { l->m.unlock(); }
++static void IOLockSleep(IOLock *l, void *, int) { l->cv.wait(l->m); }
++static void IOLockWakeup(IOLock *l, void *, bool one) { if (one) l->cv.notify_one(); else l->cv.notify_all(); }
++// writer preference, as the kernel's read/write lock has
++static void IORWLockRead(IORWLock *l) { { std::lock_guard<std::mutex> g(l->gate); } l->m.lock_shared(); }
++static void IORWLockWrite(IORWLock *l) { l->gate.lock(); l->m.lock(); l->write = true; l->gate.unlock(); }
++static void IORWLockUnlock(IORWLock *l) { if (l->write.load()) { l->write = false; l->m.unlock(); } else l->m.unlock_shared(); }
++
++struct Host { uint8_t *virt; uint64_t phys; bool ready, poisoned; uintptr_t hc; IOLock *lock; };
++static Host gHost;
++alignas(4096) static uint8_t memory[kDmaBytes];
++static std::atomic<uint32_t> doorbell{0}, interrupts{0};
++static void violated(const char *what) { fprintf(stderr, "VIOLATION: %s (doorbell %08x)\n", what, doorbell.load()); abort(); }
++
++static uint32_t read32(uintptr_t, unsigned offset) {
++  if (offset == 0x58) return doorbell.load(std::memory_order_acquire);
++  if (offset == 0x20) return interrupts.load();
++  return 0;
++}
++static void hostWrite(unsigned offset, uint32_t value) {
++  if (offset == 0x20) { interrupts &= ~value; return; }
++  if (offset != 0x58) return;
++  // Entry 0 runs alone; a read never starts while entry 0 is outstanding.
++  const uint32_t before = doorbell.fetch_or(value);
++  if ((value & 1) && before) violated("entry 0 rung with other requests outstanding");
++  if (!(value & 1) && (before & 1)) violated("read rung while entry 0 outstanding");
++  if (before & value) violated("entry rung twice");
++}
++static void maintained(const void *start, size_t length) {
++  const uint8_t *a = static_cast<const uint8_t *>(start);
++  const uint8_t *from = memory, *to = memory + 32 * 32;
++  if (a + length <= from || a >= to) return;
++  const size_t lo = a <= from ? 0 : size_t(a - from) / 64, hi = (std::min(a + length, to) - from + 63) / 64;
++  const uint32_t live = doorbell.load();
++  for (size_t line = lo; line < hi; line++)
++    if (live & (3U << (2 * line))) violated("cache maintenance on the descriptor line of an outstanding request");
++}
++static void cacheCivac(const void *s, size_t n) { maintained(s, n); }
++static void cacheInvalidate(const void *s, size_t n) { maintained(s, n); }
++static uint64_t mach_absolute_time() {
++  return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++static void clock_interval_to_deadline(uint32_t n, unsigned scale, uint64_t *d) { *d = mach_absolute_time() + uint64_t(n) * scale; }
++static void IODelay(uint32_t) { std::this_thread::yield(); }
++static IOReturn recordTransport(IOReturn r, uint32_t ocs) { gRootDiagnostic.result = r; gRootDiagnostic.ocs = ocs; return r; }
++#include "../RootCommands.h"
++
++// ---- fake controller and medium ---------------------------------------------------------------------------------
++static uint8_t blockByte(uint64_t lba, size_t at, uint32_t version) { return uint8_t(lba * 31 + at / 512 + version * 7); }
++static std::map<uint64_t, uint32_t> written;                 // lba -> version
++static std::atomic<bool> running{true};
++static std::atomic<int> checkConditions{0}, fatal{0};
++static std::atomic<uint64_t> commands{0};
++static std::atomic<uint32_t> mostOutstanding{0};
++static void controller() {
++  std::mt19937 random(1);
++  while (running) {
++    const uint32_t pending = doorbell.load(std::memory_order_acquire);
++    if (!pending) { std::this_thread::yield(); continue; }
++    if (random() % 4) { std::this_thread::yield(); }          // let requests pile up
++    const uint32_t now = doorbell.load(std::memory_order_acquire);
++    const uint32_t count = __builtin_popcount(now);
++    if (count > mostOutstanding) mostOutstanding = count;
++    unsigned entry; do entry = random() % 32; while (!(now & (1U << entry)));
++    uint32_t *utrd = reinterpret_cast<uint32_t *>(memory + 32 * entry);
++    uint8_t *ucd = reinterpret_cast<uint8_t *>(uintptr_t(utrd[4] | (uint64_t(utrd[5]) << 32)));
++    uint32_t *prd = reinterpret_cast<uint32_t *>(ucd + kPrdtOffset);
++    uint8_t *data = reinterpret_cast<uint8_t *>(uintptr_t(prd[0] | (uint64_t(prd[1]) << 32)));
++    uint8_t *rsp = ucd + kRspOffset;
++    const uint64_t lba = loadBe32(ucd + 18);
++    const uint32_t bytes = loadBe32(ucd + 12);
++    if (fatal) { interrupts |= 0x20000; std::this_thread::yield(); continue; }
++    memset(rsp, 0, 512);
++    rsp[0] = 0x21; rsp[2] = ucd[2]; rsp[3] = ucd[3];
++    const bool sense = entry && checkConditions > 0;
++    if (sense) { checkConditions--; rsp[7] = 2; }
++    else if (ucd[16] == 0x28) {
++      assert(prd[3] == bytes - 1);
++      for (uint32_t i = 0; i < bytes; i++) {
++        const uint64_t block = lba + i / 4096;
++        const auto it = written.find(block);
++        data[i] = blockByte(block, i % 4096, it == written.end() ? 0 : it->second);
++      }
++    } else if (ucd[16] == 0x2a) {
++      for (uint32_t b = 0; b < bytes / 4096; b++) written[lba + b] = data[b * 4096] - blockByte(lba + b, 0, 0) ? 1 : 0;
++    }
++    commands++;
++    utrd[2] = 0;
++    doorbell.fetch_and(~(1U << entry), std::memory_order_release);
++  }
++}
++
++static ReadSlot slots[kReadSlots];
++alignas(4096) static uint8_t slotMemory[kReadSlots][kReadBytes];
++static void reset() {
++  memset(memory, 0, sizeof memory); written.clear(); doorbell = 0; interrupts = 0; fatal = 0; checkConditions = 0;
++  gHost = { memory, uint64_t(uintptr_t(memory)), true, false, 0, gHost.lock };
++  for (unsigned k = 0; k < kReadSlots; k++) gReadSlot[k] = { slotMemory[k], uint64_t(uintptr_t(slotMemory[k])) };
++  gStoreOpen = gLogOpen = false;
++  assert(hostStoreOpen(1u << 20, 4096));
++}
++// a block is either as first written or the new version throughout, never a mix
++static void checkBlock(uint64_t lba, const uint8_t *p, size_t at, size_t n) {
++  const uint32_t version = p[0] == blockByte(lba, at, 0) ? 0 : 1;
++  for (size_t i = 0; i < n; i++) if (p[i] != blockByte(lba, at + i, version)) violated("wrong data");
++}
++static void reader(unsigned seed, int rounds) {
++  std::mt19937 random(seed);
++  std::vector<uint8_t> out(kDataMax);
++  for (int r = 0; r < rounds; r++) {
++    const uint32_t blocks = 1 + random() % (random() % 8 ? 2 : 32);
++    const uint64_t lba = random() % 3 ? random() % 100000 : (1u << 20) + random() % 4000;
++    assert(hostRead4k(0, lba, blocks, out.data()) == kIOReturnSuccess);
++    for (uint32_t b = 0; b < blocks; b++) checkBlock(lba + b, out.data() + 4096 * b, 0, 4096);
++  }
++}
++static void windowReader(unsigned seed, int rounds) {
++  std::mt19937 random(seed);
++  const uint64_t absolute = 4096 * 7;
++  std::vector<uint8_t> out(kDataMax * 3);
++  for (int r = 0; r < rounds; r++) {
++    const uint64_t block = random() % 50000, count = 1 + random() % (random() % 8 ? 16 : 600);
++    IOReturn status = 1; uint64_t done = 0;
++    const bool queued = queueReadWindow(absolute, block, count,
++        [&](uint64_t at, const uint8_t *from, uint64_t n) { memcpy(out.data() + at, from, n); return n; }, &status, &done);
++    if (!queued) continue;                                  // a retry status: the driver repeats it the old way
++    assert(status == kIOReturnSuccess && done == count * 512);
++    for (uint64_t s = 0; s < count; s++) {
++      const uint64_t byte = absolute + (block + s) * 512;
++      checkBlock(byte / 4096, out.data() + s * 512, byte % 4096, 512);
++    }
++  }
++}
++static void writer(int rounds) {
++  std::mt19937 random(99);
++  std::vector<uint8_t> src(4096 * 4);
++  for (int r = 0; r < rounds; r++) {
++    const uint64_t lba = (1u << 20) + random() % 4000;
++    const uint32_t blocks = 1 + random() % 4;
++    for (uint32_t b = 0; b < blocks; b++) for (size_t i = 0; i < 4096; i++) src[b * 4096 + i] = blockByte(lba + b, i, 1);
++    assert(hostWrite4k(0, lba, blocks, src.data()) == kIOReturnSuccess);
++    if (r % 8 == 0) assert(hostSyncCache() == kIOReturnSuccess);
++    std::this_thread::yield();
++  }
++}
++static void load(int readers, int rounds) {
++  std::vector<std::thread> threads;
++  for (int i = 0; i < readers; i++) threads.emplace_back(i % 3 ? reader : windowReader, 10 + i, rounds);
++  threads.emplace_back(writer, rounds);
++  for (auto &t : threads) t.join();
++}
++int main() {
++  static IOLock hostMutex, slotMutex;
++  static IORWLock queue;
++  gHost.lock = &hostMutex; gSlotLock = &slotMutex; gQueueLock = &queue;
++  std::thread device(controller);
++
++  reset(); slotLimit(0); load(12, 150);
++  assert(mostOutstanding == 1 && gSlotCount.reads == 0);
++  printf("PASS: off: one request at a time, data correct with writes\n");
++
++  for (unsigned limit : {1u, 3u, 8u}) {
++    reset(); slotLimit(limit); mostOutstanding = 0;
++    const uint64_t before = gSlotCount.reads;
++    load(16, 300);
++    assert(gSlotCount.reads > before && gSlotCount.most <= limit && gSlotBusy == 0 && gSlotCount.inFlight == 0);
++    if (limit > 1) assert(mostOutstanding > 1);
++    printf("PASS: %u slots: up to %u at once, data correct with writes\n", limit, mostOutstanding.load());
++  }
++
++  reset(); slotLimit(8); checkConditions = 200;
++  const uint64_t retried = gSlotCount.retried;
++  load(12, 300);
++  assert(gSlotCount.retried > retried && !gHost.poisoned);
++  printf("PASS: a device status on a read slot is repeated through entry 0\n");
++
++  // Toggling while readers run.
++  reset();
++  std::atomic<bool> toggling{true};
++  std::thread toggler([&] { unsigned n = 0; while (toggling) { slotLimit(n++ % 9); std::this_thread::sleep_for(std::chrono::microseconds(300)); } });
++  load(16, 300); toggling = false; toggler.join();
++  printf("PASS: switching the number of slots under load\n");
++
++  reset(); slotLimit(8); fatal = 1;
++  std::vector<std::thread> threads;
++  std::atomic<int> failed{0};
++  for (int i = 0; i < 24; i++) threads.emplace_back([&] { std::vector<uint8_t> out(4096); if (hostRead4k(0, 5, 1, out.data()) != kIOReturnSuccess) failed++; });
++  for (auto &t : threads) t.join();
++  assert(failed == 24 && gHost.poisoned && !gHost.ready);
++  const uint32_t stuck = doorbell.load();
++  std::vector<uint8_t> out(4096);
++  assert(hostRead4k(0, 6, 1, out.data()) != kIOReturnSuccess && doorbell.load() == stuck);
++  printf("PASS: a fatal error fails every reader, none is left waiting, nothing more is sent\n");
++  running = false; device.join();
++  return 0;
++}
+diff --git a/tests/SlotMark.c b/tests/SlotMark.c
+new file mode 100644
+index 0000000..7c5a654
+--- /dev/null
++++ b/tests/SlotMark.c
+@@ -0,0 +1,124 @@
++/* SPDX-License-Identifier: MIT */
++/* Host test of SlotMark.h: cc -std=c11 -Wall -Wextra -Werror -I.. SlotMark.c && ./a.out */
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++#include "SlotMark.h"
++
++#define BLOCKS 4096u                     /* a small LUN */
++#define LAST   (BLOCKS - 1u)
++static uint8_t disk[BLOCKS * SLOT_BLOCK], pristine[BLOCKS * SLOT_BLOCK];
++static int writes, fail_write = -1, fail_count = 1, tear_write = -1, tear_blocks, readonly;
++/* writes number fail_write .. fail_write+fail_count-1 fail; a large fail_count is a power cut */
++
++static int rd(void *c, uint64_t lba, uint32_t n, void *d) {
++  (void)c; if (lba + n > BLOCKS) return 1;
++  memcpy(d, disk + lba * SLOT_BLOCK, (size_t)n * SLOT_BLOCK); return 0;
++}
++static int wr(void *c, uint64_t lba, uint32_t n, const void *s) {
++  (void)c; if (lba + n > BLOCKS || readonly) return 1;
++  int me = writes++;
++  if (fail_write >= 0 && me >= fail_write && me - fail_write < fail_count) return 1;
++  if (tear_write >= 0 && me > tear_write) return 1;                    /* power stays off after a torn write */
++  if (me == tear_write) { memcpy(disk + lba * SLOT_BLOCK, s, (size_t)tear_blocks * SLOT_BLOCK); return 1; }  /* part of it landed */
++  memcpy(disk + lba * SLOT_BLOCK, s, (size_t)n * SLOT_BLOCK); return 0;
++}
++static const slot_io io = {rd, wr, 0};
++
++static void name(uint8_t *e, const char *n) { for (int i = 0; n[i]; ++i) e[56 + 2 * i] = (uint8_t)n[i]; }
++static void header(uint8_t *h, uint64_t my, uint64_t other, uint64_t entries_lba, const uint8_t *entries) {
++  memset(h, 0, SLOT_BLOCK); memcpy(h, "EFI PART", 8);
++  slot_put32(h + 8, 0x10000); slot_put32(h + 12, 92);
++  slot_put32(h + 24, (uint32_t)my); slot_put32(h + 32, (uint32_t)other);
++  slot_put32(h + 40, 6); slot_put32(h + 48, LAST - 5); memset(h + 56, 0x5a, 16);
++  slot_put32(h + 72, (uint32_t)entries_lba); slot_put32(h + 80, 64); slot_put32(h + 84, 128);
++  slot_put32(h + 88, slot_crc32(entries, 64 * 128, ~0u));
++  slot_put32(h + 16, slot_crc32(h, 92, 16));
++}
++/* 64 entries; boot_a at 11 (unbootable), boot_b at 36 (the tablet's numbers), neighbours that must not change. */
++static void build(uint8_t a, uint8_t b) {
++  static uint8_t e[SLOT_ENTRY_BLOCKS * SLOT_BLOCK];
++  memset(disk, 0, sizeof disk); memset(e, 0, sizeof e);
++  for (unsigned i = 0; i < 64; ++i) { char n[12]; snprintf(n, sizeof n, "part%u", i); name(e + i * 128, n); memset(e + i * 128, (int)i + 1, 48); e[i * 128 + 54] = 0x11; }
++  memset(e + 11 * 128 + 56, 0, 72); name(e + 11 * 128, "boot_a"); e[11 * 128 + 54] = a;
++  memset(e + 36 * 128 + 56, 0, 72); name(e + 36 * 128, "boot_b"); e[36 * 128 + 54] = b;
++  memcpy(disk + 2 * SLOT_BLOCK, e, sizeof e);
++  memcpy(disk + (LAST - 4) * (size_t)SLOT_BLOCK, e, sizeof e);
++  header(disk + SLOT_BLOCK, 1, LAST, 2, e);
++  header(disk + LAST * (size_t)SLOT_BLOCK, LAST, 1, LAST - 4, e);
++  memcpy(pristine, disk, sizeof disk);
++  writes = 0; fail_write = tear_write = -1; fail_count = 1; readonly = 0;
++}
++
++static int copy_valid(int backup) {
++  const uint8_t *h = disk + (backup ? LAST : 1) * (size_t)SLOT_BLOCK;
++  const uint8_t *e = disk + (backup ? LAST - 4 : 2) * (size_t)SLOT_BLOCK;
++  return slot_header_ok(h, e, backup ? LAST : 1, backup ? 1 : LAST, backup ? LAST - 4 : 2);
++}
++static unsigned changed(void) { unsigned n = 0; for (size_t i = 0; i < sizeof disk; ++i) n += disk[i] != pristine[i]; return n; }
++
++int main(void) {
++  static slot_state s;
++  /* known CRC32 value */
++  assert(slot_crc32((const uint8_t *)"123456789", 9, ~0u) == 0xcbf43926u);
++  const uint8_t active6 = 0x03 | 0x04 | (6 << 3), dead = 0x80 | 0x02;
++
++  build(dead, active6);
++  assert(slot_mark(&io, LAST, &s) == SLOT_MARKED && writes == 2 && s.active == 1);
++  assert(copy_valid(0) && copy_valid(1));
++  assert(disk[(2 * SLOT_BLOCK) + 36 * 128 + 54] == (active6 | 0x40));
++  assert(disk[(LAST - 4) * (size_t)SLOT_BLOCK + 36 * 128 + 54] == (active6 | 0x40));
++  assert(changed() <= 2 * (1 + 4 + 4));                  /* one attribute byte and two CRCs per copy */
++  assert(slot_mark(&io, LAST, &s) == SLOT_ALREADY && writes == 2);
++
++  /* slot a active instead */
++  build(active6, dead); assert(slot_mark(&io, LAST, &s) == SLOT_MARKED && s.active == 0);
++
++  /* refusals: nothing is written */
++  build(dead, 0x03 | 0x04 | (7 << 3)); assert(slot_mark(&io, LAST, &s) == SLOT_E_NOT_STARTED && !writes && !changed());
++  build(dead, active6 | 0x80);         assert(slot_mark(&io, LAST, &s) == SLOT_E_NO_ACTIVE && !writes);
++  build(active6, active6);             assert(slot_mark(&io, LAST, &s) == SLOT_E_NO_ACTIVE && !writes);
++  build(dead, 0x03 | (6 << 3));        assert(slot_mark(&io, LAST, &s) == SLOT_E_NO_ACTIVE && !writes);
++  build(dead, active6); disk[SLOT_BLOCK + 56] ^= 1;          assert(slot_mark(&io, LAST, &s) == SLOT_E_PRIMARY && !writes);
++  build(dead, active6); disk[2 * SLOT_BLOCK + 40] ^= 1;      assert(slot_mark(&io, LAST, &s) == SLOT_E_PRIMARY && !writes);
++  build(dead, active6); disk[LAST * (size_t)SLOT_BLOCK] ^= 1; assert(slot_mark(&io, LAST, &s) == SLOT_E_BACKUP && !writes);
++  build(dead, active6); assert(slot_mark(&io, LAST - 1, &s) != SLOT_MARKED && !writes);     /* wrong capacity */
++  build(dead, active6);                                      /* both valid but different */
++  { uint8_t *e = disk + (LAST - 4) * (size_t)SLOT_BLOCK; e[5 * 128 + 54] ^= 1; header(disk + LAST * (size_t)SLOT_BLOCK, LAST, 1, LAST - 4, e); }
++  assert(slot_mark(&io, LAST, &s) == SLOT_E_DIFFER && !writes);
++  build(dead, active6);                                      /* a second boot_b */
++  { static uint8_t e[SLOT_ENTRY_BLOCKS * SLOT_BLOCK]; memcpy(e, disk + 2 * SLOT_BLOCK, sizeof e);
++    memset(e + 20 * 128 + 56, 0, 72); name(e + 20 * 128, "boot_b");
++    memcpy(disk + 2 * SLOT_BLOCK, e, sizeof e); memcpy(disk + (LAST - 4) * (size_t)SLOT_BLOCK, e, sizeof e);
++    header(disk + SLOT_BLOCK, 1, LAST, 2, e); header(disk + LAST * (size_t)SLOT_BLOCK, LAST, 1, LAST - 4, e); }
++  assert(slot_mark(&io, LAST, &s) == SLOT_E_NO_BOOT && !writes);
++
++  /* write protected: nothing changes */
++  build(dead, active6); readonly = 1; assert(slot_mark(&io, LAST, &s) == SLOT_E_WRITE_BACKUP && !changed());
++
++  /* power lost before or during either write: at least one copy stays valid */
++  for (int w = 0; w < 2; ++w)
++    for (int torn = 0; torn < (int)SLOT_IMAGE_BLOCKS; ++torn) {   /* 0: nothing landed, n: the first n blocks */
++      build(dead, active6);
++      if (torn) {tear_write = w; tear_blocks = torn;} else {fail_write = w; fail_count = 1000;}
++      assert(slot_mark(&io, LAST, &s) != SLOT_MARKED);
++      assert(copy_valid(0) || copy_valid(1));
++      if (w == 0) assert(copy_valid(0) && !memcmp(disk, pristine, 6 * SLOT_BLOCK));  /* primary untouched */
++      else assert(copy_valid(1));
++      printf("  write %d, %d blocks landed: primary %s, backup %s\n", w + 1, torn, copy_valid(0) ? "valid" : "invalid", copy_valid(1) ? "valid" : "invalid");
++    }
++
++  /* the primary write fails while the system keeps running: retried, then the old primary is put back */
++  build(dead, active6); fail_write = 1; fail_count = 1;
++  assert(slot_mark(&io, LAST, &s) == SLOT_MARKED && writes == 3 && copy_valid(0) && copy_valid(1));
++  build(dead, active6); fail_write = 1; fail_count = 3;
++  assert(slot_mark(&io, LAST, &s) == SLOT_E_WRITE_PRIMARY && writes == 5 && copy_valid(0) && copy_valid(1));
++  assert(!memcmp(disk, pristine, 6 * SLOT_BLOCK));                    /* primary as before */
++
++  /* the guard itself */
++  build(dead, active6); assert(slot_load(&io, LAST, &s) == SLOT_NEEDED && slot_plan(&s) == SLOT_NEEDED);
++  s.new_primary[SLOT_BLOCK + 11 * 128 + 54] ^= 1;
++  assert(!slot_change_ok(s.primary, s.new_primary, 0, SLOT_BLOCK, 36));
++  puts("SlotMark tests pass");
++  return 0;
++}
+diff --git a/tests/TransferPoll.cpp b/tests/TransferPoll.cpp
+index 3005110..4cf5cb6 100644
+--- a/tests/TransferPoll.cpp
++++ b/tests/TransferPoll.cpp
+@@ -20,6 +20,18 @@ struct FakePort {
+   void delay() { assert(!expired()); ++index; }
+ };
+ 
++// Suspended once, right after the first doorbell (at=0) or interrupt (at=1) read; each read returns the value from before.
++struct PausedPort {
++  unsigned at;
++  bool finishes = true, late = false, done = false;
++  void pause(unsigned here) { if (here == at && !late) { late = true; done = finishes; } }
++  uint32_t doorbell() { const uint32_t db = done ? 0 : 1; pause(0); return db; }
++  uint32_t interrupt() { pause(1); return 0; }
++  uint32_t completedOcs() { return done ? 0 : 15; }
++  bool expired() { return late; }
++  void delay() {}
++};
++
+ int main()
+ {
+   // Exact IMG_2971 observation must not be treated as a completed command.
+@@ -54,5 +66,17 @@ int main()
+     assert(pollUfsTransfer(fatal, f) == UfsTransferEnd::Fatal);
+     assert(fatal.reads == 0 && f.interruptSeen == mask); // Fatal wins over OCS=0.
+   }
+-  puts("PASS: unaccepted, delayed, immediate, failed, stuck and fatal UFS completions");
++  // The thread is suspended (a sleep) just after an MMIO read, past the deadline, and the command finishes meanwhile:
++  // that is a completion, not a timeout.
++  for (unsigned at = 0; at < 2; ++at) {
++    PausedPort paused{at};
++    UfsTransferPoll g;
++    assert(pollUfsTransfer(paused, g) == UfsTransferEnd::Completed && g.ocs == 0);
++  }
++  // Still unfinished when looked at after the deadline: a timeout, as before.
++  PausedPort hung{0};
++  hung.finishes = false;
++  UfsTransferPoll h;
++  assert(pollUfsTransfer(hung, h) == UfsTransferEnd::Timeout);
++  puts("PASS: unaccepted, delayed, immediate, failed, stuck and fatal UFS completions; a pause past the deadline");
+ }

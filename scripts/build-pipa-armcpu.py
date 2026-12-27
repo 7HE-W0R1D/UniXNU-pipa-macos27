@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compile ArmCpu with dynamic GICD_TYPER SPI-IPI base for SM8250 (960 INTIDs -> base 952).
 
-Upstream UniXNU drivers/ArmCpu/ArmCpu.cpp hardcodes kIpiSpiBase = 1008 (valid on
+Upstream UniXNU drivers/ArmCpu/ArmCpu.cpp hardcodes kIpiSpiBase (1004 in the 2026-12 ArmCpu, 1008 before) (valid on
 1020-INTID GICv3 distributors such as SM8550, out of range on SM8250's 960-INTID
 GICv3, causing armcpu-spi-ipi=1 to deliver 0 IPIs). This script stages ArmCpu.cpp
 with dynamic armcpu_spi_ipi_base = min(1008, capped_interrupts - 8) (= 952 on
@@ -26,47 +26,25 @@ text = src_orig.read_text()
 if 'volatile uint32_t armcpu_spi_ipi_base = 0;' not in text:
     replacements = [
         (
+            'volatile uint64_t armcpu_ipi_sent = 0;       // SGIs the kernel asked ArmCpu::signalCPU to send\n',
             'volatile uint64_t armcpu_ipi_sent = 0;       // SGIs the kernel asked ArmCpu::signalCPU to send\n'
-            'volatile uint64_t armcpu_ipi_selftest_sent = 0;',
-            'volatile uint64_t armcpu_ipi_sent = 0;       // SGIs the kernel asked ArmCpu::signalCPU to send\n'
-            'volatile uint32_t armcpu_spi_ipi_base = 0;   // Top 8 SPIs of GICD (1008 on SM8550, 952 on SM8250)\n'
-            'volatile uint64_t armcpu_ipi_selftest_sent = 0;',
+            'volatile uint32_t armcpu_spi_ipi_base = 0;   // INTID of the SPI that stands for IPI to core 0 (1004 on 1020-INTID GICs, 952 on SM8250)\n',
         ),
         (
-            "static const uint32_t kIpiSpiBase = 1008;   // INTIDs 1008..1015 stand for 'IPI to logical core 0..7'",
-            "// Software-pended SPIs [armcpu_spi_ipi_base .. +7] stand for 'IPI to logical core 0..7'.",
-        ),
-        (
-            'static void spiIpiConfigure (uintptr_t dist, uint32_t core, uint64_t aff)\n'
-            '{\n'
-            '  const uint32_t id = kIpiSpiBase + core;',
-            'static void spiIpiConfigure (uintptr_t dist, uint32_t core, uint64_t aff)\n'
-            '{\n'
-            '  const uint32_t base = armcpu_spi_ipi_base;\n'
-            '  if (base == 0) { return; }\n'
-            '  const uint32_t id = base + core;',
-        ),
-        (
-            'static void spiIpiSend (uintptr_t dist, uint32_t core)\n'
-            '{\n'
-            '  const uint32_t id = kIpiSpiBase + core;',
-            'static void spiIpiSend (uintptr_t dist, uint32_t core)\n'
-            '{\n'
-            '  const uint32_t base = armcpu_spi_ipi_base;\n'
-            '  if (base == 0) { return; }\n'
-            '  const uint32_t id = base + core;',
+            "static const uint32_t kIpiSpiBase = 1004;   // INTIDs 1004..1019 stand for 'IPI to logical core 0..15'\n"
+            'static_assert (kIpiSpiBase + ARMCPU_SMP_SLOTS <= 1020 && (kIpiSpiBase / 32) == ((kIpiSpiBase + ARMCPU_SMP_SLOTS - 1) / 32),\n'
+            '               "SPI IPI range must stay within one GICD word and below special INTID 1020");\n',
+            "// Software-pended SPIs [kIpiSpiBase ..] stand for 'IPI to logical core 0..'. SM8250's GICD has 960 INTIDs, so initDistributor\n"
+            "// moves the base from 1004 down to its top 8 (952); the 8 cores stay inside one GICD word.\n"
+            'static uint32_t kIpiSpiBase = 1004;\n',
         ),
         (
             '  unsigned interrupts = ((read32 (dist, 4) & 31) + 1) * 32;\n'
             '  for (unsigned id = 32; id < interrupts && id < 1020; id += 32) {',
             '  unsigned interrupts = ((read32 (dist, 4) & 31) + 1) * 32;\n'
-            '  unsigned capped = interrupts > 1020 ? 1020 : interrupts;\n'
-            '  armcpu_spi_ipi_base = capped >= 1016 ? 1008U : (capped >= 40 ? capped - 8U : 0U);\n'
+            '  if (interrupts < 1020) { kIpiSpiBase = interrupts >= 40 ? interrupts - 8U : 1004U; }\n'
+            '  armcpu_spi_ipi_base = kIpiSpiBase;\n'
             '  for (unsigned id = 32; id < interrupts && id < 1020; id += 32) {',
-        ),
-        (
-            '    } else if (gSpiIpi && (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + 8) {',
-            '    } else if (gSpiIpi && armcpu_spi_ipi_base != 0 && (id & 0xffffff) >= armcpu_spi_ipi_base && (id & 0xffffff) < armcpu_spi_ipi_base + 8) {',
         ),
     ]
     for old, new in replacements:

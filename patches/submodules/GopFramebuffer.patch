@@ -1,0 +1,280 @@
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index d35395a..a5eb266 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -38,6 +38,8 @@ extern "C" void native_legacy_swap_stage(unsigned);
+ extern "C" void native_legacy_client_enter(task_t,uint32_t);
+ extern "C" void native_legacy_client_observed(IOReturn,IOUserClient *);
+ extern "C" void native_legacy_pm_observed(unsigned,IOReturn,unsigned long);
++// Board panel power for display sleep (0 off, otherwise on); optional.
++extern "C" void native_legacy_panel_power(unsigned long) __attribute__((weak_import));
+ #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+ extern "C" void vc_progress_set(boolean_t enable,uint32_t vc_delay);   // osfmk/console/video_console.h
+ #endif
+@@ -310,6 +312,24 @@ extern "C" bool native_adreno_surface_fence(uint64_t first_pa,uint64_t mid_pa,ui
+ extern "C" void native_adreno_register_display_wake(void (*cb)(void *ctx),void *ctx) __attribute__((weak_import));
+ extern "C" void native_adreno_arm_display_watch(uint32_t r0Target,uint32_t r1Target,uint32_t globalTarget,bool useSurface) __attribute__((weak_import));
+ extern "C" void native_adreno_disarm_display_watch(void) __attribute__((weak_import));
++// pipa (Xiaomi Pad 6, DPU 6.0): direct scanout is switched at run time by kern.pipa_direct (device package/PipaProf.c, which defines these):
++// mode >= 2 asks for it once the display bank translates; ready reports startDirect's outcome; latch_us is how long after a flush a flip
++// counts as shown, because on pipa no display controller register is ever read (a read panicked the kernel with an SError).
++extern "C" volatile uint32_t pipa_direct_mode __attribute__((weak_import)),pipa_direct_latch_us __attribute__((weak_import));
++extern "C" volatile uint32_t pipa_direct_ready __attribute__((weak_import)),pipa_direct_starts __attribute__((weak_import));
++// Why a swap did not take the direct branch on pipa: [0] took it, [1] not switched on, [2] half-float surface, [3] GPU bypass, [4] a latch in
++// flight, [5] the last surface format (fourcc), [6] its planes.
++extern "C" volatile uint32_t pipa_direct_why[8] __attribute__((weak_import));
++// pipa: when the panel last began a refresh (kern.pipa_vsync, PipaProf.c), 0 while its interrupt is off.
++extern "C" volatile uint64_t pipa_vsync_last __attribute__((weak_import));
++// 0 also when the last one is older than 50 ms: then the interrupt has stopped, and nothing may wait for it.
++static uint64_t pipaVsync() {
++    const uint64_t last=&pipa_vsync_last?pipa_vsync_last:0;
++    return last && mach_absolute_time()-last<50ull*19200?last:0;
++}
++// kern.pipa_pace: refreshes a direct frame stays at least before the next one may replace it (0 or 1: no pacing).
++extern "C" volatile uint32_t pipa_direct_pace __attribute__((weak_import));
++extern "C" void pipa_lag_note(unsigned kind,int x,int y) __attribute__((weak_import));
+ // The swap lifecycle: native_legacy_ring holds the newest native_legacy_ring_cap events (allocated at start: a static array of this size no longer fits the kernel's data segment), {[0] microseconds since boot (64 bit), [1] event << 56 | slot + 1 << 48 |
+ // swaps validated and not retired << 40 | GPU fences outstanding << 24 | the request's tag (24 bits)}. Events: 1 swap validated, 2 fence wait
+ // begun, 3 fence passed, 4 flipped to a slot, 5 latched, 6 retired, 7 offered to the GPU copy, 8 blank frame. native_legacy_snap is the 64
+@@ -429,6 +449,10 @@ extern "C" void native_legacy_ioav_timing_colors(OSObject *timing,OSArray *color
+ // IOMobileFramebufferLegacy::hotPlug_notify(unsigned long long) (macOS): the digital out state IOMobileFramebufferGetDigitalOutState answers.
+ extern "C" void native_legacy_hotplug_notify(void *display,uint64_t state);
+ // The request fields validateSwap reads (rectangles, layer masks, options, dimensions, surfaces), for the rejection report of the board probe.
++extern "C" { volatile uint32_t native_legacy_partial_rect[5]; }
++// The second rectangle of the last accepted swap ({1, x, y, w, h}; 0 before the first), full or not: where macOS means the picture to
++// sit. The copy still fills the whole display, so the finger input (pipa PipaMacHidInput) maps touches into it to match.
++extern "C" { volatile uint32_t native_legacy_dest_rect[5]; }
+ extern "C" const unsigned native_legacy_request_layout[6]={kRequestRect0,kRequestRect1,kRequestMasks,kRequestOptions,kRequestDims,kRequestSurfaces};
+ extern "C" OSObject *native_legacy_ioav_color(uint32_t standardType,uint32_t depth,uint32_t encoding,uint32_t range,uint32_t eotf,
+     uint32_t colorimetry,bool,const OSDictionary *,const OSDictionary *,const OSDictionary *,const OSSet *);
+@@ -625,7 +649,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     }
+     const char *scanReach(int entry) const {
+         if(entry<0 || entry>=int(kDirectSlots))return nullptr;
+-        if(!directBoot && mdp && directSlots[entry].iova && mdp[(kVig[0]+0x14)/4]==directSlots[entry].iova)
++        if(!pipaBoard && !directBoot && mdp && directSlots[entry].iova && mdp[(kVig[0]+0x14)/4]==directSlots[entry].iova)
+             return "VIG0 active IOVA scans the page";
+         if(entry==shownSlot)return "shownSlot scans the page";
+         if(entry==pendingSlot)return "pendingSlot armed for latch";
+@@ -687,7 +711,41 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     IOTimerEventSource *fenceTimer=nullptr;
+     IOInterruptEventSource *fenceWakeSource=nullptr;
+     bool directOn=false,directBoot=true;
+-    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;
++    static constexpr uint32_t kVig[2]={0x4000,0x6000};
++    // sheng (DPU 9.2) values; startDirect replaces them on pipa (CTL 0 at 0x1000, the firmware frame buffer at 0x9c000000, 7200-byte rows).
++    uint32_t kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;
++    bool pipaBoard=false,pipaReady=false;
++    uint64_t lastFlipAbs=0;
++    uint64_t lastShownAbs=0;   // pipa: the refresh at which the frame on screen appeared (0 without the panel's interrupt)
++    // pipa: when a finished frame may be flipped, 0 for now. The time from a frame's start to its end varies by about 4 ms either way, which
++    // put one frame in four a refresh early or late (2026-12-26). A frame that would appear sooner than the pace waits, and that wait then
++    // absorbs the next late one. A flip lands at the first refresh after it, so it is due just after the refresh before.
++    // +16: the first frame after a pause waits one refresh more, so that a movement has its reserve from the start and not after its first
++    // late frame.
++    const void *primeFor=nullptr;uint64_t primeUntil=0;
++    uint64_t paceUntil(uint64_t now,const void *request) {
++        const unsigned mode=&pipa_direct_pace?pipa_direct_pace:0,pace=mode&15;
++        const uint64_t refresh=pipaVsync();
++        if(!pipaBoard || !directOn || pace<2 || pace>4 || !refresh || !vsyncInterval)return 0;
++        uint64_t margin=0;nanoseconds_to_absolutetime(100000ull,&margin);
++        // The frame before has not appeared yet: look again after the next refresh (latchTick retires it then).
++        if(latchRequest)return refresh+vsyncInterval>now?refresh+vsyncInterval+margin:now+margin;
++        if(!lastShownAbs)return 0;
++        if((mode&16) && now>lastShownAbs+(pace+(mode>>8))*vsyncInterval) {
++            if(primeFor!=request){primeFor=request;primeUntil=refresh+vsyncInterval+margin;}
++            return primeUntil>now?primeUntil:0;
++        }
++        const uint64_t due=lastShownAbs+(pace-1)*vsyncInterval+margin;
++        return due>now?due:0;
++    }
++    static void pipaReadyIs(uint32_t v) {if(&pipa_direct_ready)pipa_direct_ready=v;}
++    // pipa: direct scanout on and off at a quiet moment, as kern.pipa_direct asks (the display bank must be translating).
++    void pipaGate() {
++        if(!pipaReady || !&pipa_direct_mode)return;
++        const bool want=pipa_direct_mode>=2 && &native_ufs_dpu_state && (native_ufs_dpu_state>>16)==0x8000;
++        if(want && !directOn){directBoot=true;shownSlot=-1;directOn=true;}
++        else if(!want && directOn && !latchRequest && !stagedRequest && !fenceFor){directToBoot();directOn=false;}
++    }
+     static void fenceWakeCallback(void *ctx) {
+         auto *d=static_cast<NativeLegacyDisplay *>(ctx);
+         if(d && d->fenceWakeSource)d->fenceWakeSource->interruptOccurred(nullptr,nullptr,0);
+@@ -716,7 +774,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     }
+     void startDirect() {
+         unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
+-        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;
++        pipaBoard=&pipa_direct_mode && primary && bootMapping && bootMapping->getPhysicalAddress()==0x9c000000ULL;
++        if(pipaBoard){kCtlFlush=0x1018;kBootIova=0x9c000000U;kBootStride=7200;pipaReadyIs(1);}
++        if(!&native_ufs_dpu_map || !&native_ufs_dpu_state || !primary){if(pipaBoard)pipaReadyIs(2);return;}
++        if(!pipaBoard && (mode<2 || !(native_ufs_dpu_state>>31)))return;
+         IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
+         mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
+         if(memory)memory->release();
+@@ -727,6 +788,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         if(!mdpMap || !directPages || !latchTimer || !fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {
+             OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);
+             if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}
++            if(pipaBoard)pipaReadyIs(4);
+             return;
+         }
+         mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
+@@ -735,7 +797,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         unsigned pipeMode=1;PE_parse_boot_argn("gop-direct-pipeline",&pipeMode,sizeof(pipeMode));
+         gopDirectPipeline=(pipeMode!=0);
+         unsigned irqMode=1;PE_parse_boot_argn("gop-fence-irq",&irqMode,sizeof(irqMode));
+-        gopFenceIrq=(irqMode!=0);
++        gopFenceIrq=(irqMode!=0) && !pipaBoard;   // pipa: no GPU wake for the display, the fence timer polls
+         if(gopFenceIrq && &native_adreno_register_display_wake) {
+             fenceWakeSource=IOInterruptEventSource::interruptEventSource(this,&NativeLegacyDisplay::fenceWakeFired);
+             if(fenceWakeSource) {
+@@ -761,7 +823,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         pendingE1={};
+         latchCoarseWake=false;
+         native_legacy_e1_stats[0]=gopSurfaceFence?1ull:0ull;
+-        directOn=true;
++        directOn=!pipaBoard;
++        if(pipaBoard){pipaReady=true;pipaReadyIs(0x80000000U|(&pipa_direct_starts?++pipa_direct_starts:1));}
+         __atomic_store_n(&gDirectDisplay,this,__ATOMIC_RELEASE);
+     }
+     // The diagnostic screenshot reads the boot memory, which the display no longer scans: draw the surface on screen into it (rows of the
+@@ -832,6 +895,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=stride&0xffff;}
+         __asm__ volatile("dsb sy" ::: "memory");
+         mdp[kCtlFlush/4]=0x3;
++        lastFlipAbs=mach_absolute_time();
+         __asm__ volatile("dsb sy" ::: "memory");
+     }
+     // The slot that holds this surface, mapping it into a free one (never the one on screen or the one waiting to latch) the first time.
+@@ -932,6 +996,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             if(globalDone && !e1GlobalReadyUs)e1GlobalReadyUs=now;
+         }
+         const bool ready=(gopSurfaceFence && e1HaveSurf)?surfDone:globalDone;
++        if(ready)if(const uint64_t until=paceUntil(mach_absolute_time(),request)) {
++            fenceTimer->wakeAtTime(until);return false;
++        }
+         if(ready) {
+             disarmFenceWatch();
+             if(fenceTimer)fenceTimer->cancelTimeout();
+@@ -1140,7 +1207,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         if(!latchRequest)return;
+         const uint64_t latchNow=mach_absolute_time();
+         uint64_t ns=0;absolutetime_to_nanoseconds(latchNow-latchStart,&ns);
+-        const uint32_t flush=mdp[kCtlFlush/4];
++        uint32_t flush=0;
++        if(pipaBoard) {
++            uint64_t sinceFlip=0;absolutetime_to_nanoseconds(latchNow-lastFlipAbs,&sinceFlip);
++            const uint64_t latchNs=uint64_t(&pipa_direct_latch_us?pipa_direct_latch_us:8500)*1000;
++            flush=sinceFlip<latchNs?0x3:0;   // still "pending" until one refresh has passed since the flush write
++            // With the panel's interrupt a flip is shown at the first refresh after it (one that came within 50 us may have missed the flush).
++            if(const uint64_t refresh=pipaVsync()) {
++                uint64_t margin=0;nanoseconds_to_absolutetime(50000ull,&margin);
++                if(sinceFlip<40000000ull)flush=refresh>lastFlipAbs+margin?0:0x3;
++            }
++        } else flush=mdp[kCtlFlush/4];
+         gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);
+         const bool pending=(flush&0x3)!=0, late=ns>=50000000ull;
+         if(pending && !late){armLatchTimer(false);return;}
+@@ -1241,6 +1318,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         native_legacy_direct[5]=native_legacy_direct[5]+us;
+         const int prevShown=shownSlot;
+         shownSlot=pendingSlot;pendingSlot=-1;
++        lastShownAbs=pipaBoard && !pending?pipaVsync():0;
++        if(&pipa_lag_note)pipa_lag_note(8,0,0);
+         stat(10);note(5,shownSlot,latchRequest);
+         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
+         const uint64_t confirmedTime=pending?0:latchNow;
+@@ -1292,6 +1371,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         native_legacy_vsync_observed(1,vsyncHz);
+         vsyncNext+=vsyncInterval;
+         if(vsyncNext<=now){vsyncNext=now+vsyncInterval;native_legacy_vsync_observed(3,vsyncHz);}
++        if(pipaBoard)if(const uint64_t refresh=pipaVsync())vsyncPllAnchor=refresh;
+         if(gopVsyncPll && vsyncInterval && vsyncPllMaxSlew && vsyncPllAnchor &&
+            now>=vsyncPllAnchor && (now-vsyncPllAnchor)<=vsyncInterval*16ull && vsyncNext>vsyncPllAnchor) {
+             const uint64_t rem=(vsyncNext-vsyncPllAnchor)%vsyncInterval;
+@@ -1465,15 +1545,28 @@ public:
+         IOReturn status=IOMobileFramebufferLegacy::setPowerState(ordinal,device);
+         native_legacy_pm_observed(4,status,ordinal);return status;
+     }
++#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
++    // Display sleep: WindowServer's "set power state 0" reaches IOMobileFramebufferUserClient::request_power_change, which
++    // tail-calls this virtual (slot 345) with the requested state and no device. The original keeps its own bookkeeping;
++    // the GOP panel has no power switch of its own, so the board turns its backlight and input off and on around it.
++    IOReturn setAPIPowerState(unsigned long state,IOService *device) override {
++        if(primary && state && &native_legacy_panel_power)native_legacy_panel_power(state);
++        IOReturn status=IOMobileFramebufferLegacy::setAPIPowerState(state,device);
++        if(primary && !state && &native_legacy_panel_power)native_legacy_panel_power(state);
++        return status;
++    }
++#endif
+     // The explicit offline system-client experiment publishes only the real
+     // GOP mode. Unknown backend calls retain their stop-with-caller guards.
+     void registerService(IOOptionBits options=0) override {
+         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-register",&enabled,sizeof(enabled));
+         if(enabled!=1)native_legacy_backend_guard(84,this,__builtin_return_address(0));
+         // Nothing in the family publishes IOMFBDisplayRefresh (its platform subclass does), and without it the render server keeps its own
+-        // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when vsync asks for more.
++        // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when vsync asks for more,
++        // or for a fixed rate (vsync-fixed=1, 60 Hz included; as device/drivers/GopFramebuffer/NativeLegacyDisplay.cpp already does).
+         unsigned hz=native_legacy_refresh_hz();
+-        if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
++        unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
++        if(primary && (hz>60 || (hz && locked==1)) && hz<=240)native_legacy_set_refresh_properties(this);
+         IOService::registerService(options);native_legacy_registration_observed(this);
+     }
+     bool isMainDisplay() override {return primary;}
+@@ -1485,8 +1578,10 @@ public:
+     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
+         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
+         unsigned hz=native_legacy_refresh_hz();
+-        if(hz<=60 || hz>240)return true;
+         unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
++        // At 60 Hz too when fixed: with the generic 24 to 60 Hz range a render server whose frames miss 1/60 s settles at 24 Hz
++        // (the device fork's note, TB128FU: swaps every 41.7 ms while each frame was done in 11 to 19 ms).
++        if(!hz || hz>240 || (hz<=60 && locked!=1))return true;
+         const uint64_t interval=(1ull<<32)/hz;
+         uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);
+         words[0]=interval;words[1]=machTime;
+@@ -1512,6 +1607,7 @@ public:
+     void kickOnce() {
+         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
+         stat(1);
++        pipaGate();
+         if(enabled!=1 || !logicalPM || !bootMapping || !primary){stat(3);return;}
+         if(transferred) {
+             if(gopDirectPipeline && directOn && latchRequest && !stagedRequest) {
+@@ -1606,6 +1702,10 @@ public:
+             }
+             obsSet(6,format);obsSet(7,planes);
+         }
++        if(pipaBoard && &pipa_direct_why[0]) {
++            const unsigned why=!directOn?1:half?2:gpuBypass?3:latchRequest?4:0;
++            pipa_direct_why[why]=pipa_direct_why[why]+1;pipa_direct_why[5]=format;pipa_direct_why[6]=planes;
++        }
+         if(directOn && !half && !gpuBypass && !latchRequest) {
+             const int slot=directSlot(surface,memory);
+             if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {transferred=true;return;}
+@@ -1949,10 +2049,19 @@ public:
+             if(surface && surface->metaCast("IOSurface") && !surfaces[1] && !surfaces[2] && !surfaces[3] &&
+                native_legacy_single_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {
+                 reason=3;bool rectangles=true;
+-                const unsigned rectOffsets[]={kRequestRect0,kRequestRect1};
+-                for(unsigned offset: rectOffsets) {
+-                    uint32_t rect[4]={};memcpy(rect,bytes+offset,sizeof(rect));
+-                    rectangles=rectangles && rect[0]==0 && rect[1]==0 && rect[2]==width && rect[3]==height;
++                {   // Source rectangle: the whole surface.
++                    uint32_t rect[4]={};memcpy(rect,bytes+kRequestRect0,sizeof(rect));
++                    rectangles=rect[0]==0 && rect[1]==0 && rect[2]==width && rect[3]==height;
++                }
++                {   // Second rectangle: WindowServer sends a smaller one while it animates a rotation (measured on pipa:
++                    // 39,116,1722,2755 for a 1800x2880 display). Diagnostic: accept any rectangle inside the display and still
++                    // copy the whole surface, so the rotation can finish; count such swaps and keep the last rectangle.
++                    uint32_t rect[4]={};memcpy(rect,bytes+kRequestRect1,sizeof(rect));
++                    const bool full=rect[0]==0 && rect[1]==0 && rect[2]==width && rect[3]==height;
++                    const bool inside=rect[2] && rect[3] && rect[0]+rect[2]<=width && rect[1]+rect[3]<=height;
++                    if(!full && inside) {native_legacy_partial_rect[0]=native_legacy_partial_rect[0]+1;for(unsigned i=0;i<4;i++)native_legacy_partial_rect[1+i]=rect[i];}
++                    if(full || inside) {for(unsigned i=0;i<4;i++)native_legacy_dest_rect[1+i]=rect[i];native_legacy_dest_rect[0]=1;}
++                    rectangles=rectangles && (full || inside);
+                 }
+                 bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
+                 if(width && height && rectangles && options && word(kRequestDims)==width && word(kRequestDims+4)==height) {

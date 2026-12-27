@@ -273,7 +273,13 @@ def main():
             frontend_patch = REPO_ROOT / "patches/metal/0017-frontend-stderr-texture-refusal.patch"
             if not frontend_patch.is_file():
                 raise SystemExit(f"Missing frontend patch: {frontend_patch}")
-            run(["patch", "-p1", "--no-backup-if-mismatch", "-d", patched_src, "-i", frontend_patch])
+            # pipa repro: the patch only adds stderr logging of texture refusals and targets a newer AdrenoMetal
+            # (applies from UniXNU AdrenoMetal 9c9a209, 2026-11-28); skip it when the pinned frontend differs.
+            if subprocess.run(["patch", "-p1", "--dry-run", "-s", "-d", str(patched_src), "-i", str(frontend_patch)],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                run(["patch", "-p1", "--no-backup-if-mismatch", "-d", patched_src, "-i", frontend_patch])
+            else:
+                print(f"SKIP: {frontend_patch.name} does not apply to this AdrenoMetal (diagnostics only)")
             src_mm = staged_mm
         obj = out / (mm + ".o")
         run([

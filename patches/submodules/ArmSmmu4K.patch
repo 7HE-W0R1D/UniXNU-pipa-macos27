@@ -1,0 +1,160 @@
+diff --git a/ArmSmmu4KContext.c b/ArmSmmu4KContext.c
+index 2cc334e..5e91443 100644
+--- a/ArmSmmu4KContext.c
++++ b/ArmSmmu4KContext.c
+@@ -75,10 +75,14 @@ ArmSmmu4KStatus ArmSmmu4KValidateContextReadback(const ArmSmmu4KContextConfig *c
+      * writes it and never reads it back. A shared ASID namespace is safe because every bank's ASID is the
+      * caller's exclusive lease. Only 1 -> 0 is accepted. */
+     const uint32_t asidpne_clear=expected.sctlr&~observed->sctlr&UINT32_C(0x1000);
++    /* TCR.EPD1 (bit 23) is written 1 without an upper region but reads 0 once the Adreno CP switched TTBR0 itself (UniXNU/ArmSmmu4K, on
++     * an A740). No address of the device lies in the upper region. Only 1 -> 0, only for a switched TTBR0. */
++    const uint32_t epd1_clear=c->ttbr0_switched && !c->upper?expected.tcr&~observed->tcr&UINT32_C(0x800000):0;
+     if(expected.cbar!=observed->cbar || expected.cba2r!=observed->cba2r ||
+-        expected.tcr!=observed->tcr || ((expected.tcr2^observed->tcr2)&~tbi_set) ||
++        ((expected.tcr^observed->tcr)&~epd1_clear) || ((expected.tcr2^observed->tcr2)&~tbi_set) ||
+         expected.mair0!=observed->mair0 || expected.mair1!=observed->mair1 ||
+-        ((expected.sctlr^observed->sctlr)&~asidpne_clear) || observed->reserved_zero || expected.ttbr0!=observed->ttbr0 ||
+-        expected.ttbr1!=observed->ttbr1)return ArmSmmu4KStateMismatch;
++        ((expected.sctlr^observed->sctlr)&~asidpne_clear) || observed->reserved_zero ||
++        (!c->ttbr0_switched && expected.ttbr0!=observed->ttbr0) ||
++        ((!c->ttbr0_switched || c->upper) && expected.ttbr1!=observed->ttbr1))return ArmSmmu4KStateMismatch;
+     return ArmSmmu4KSuccess;
+ }
+diff --git a/ArmSmmu4KContext.h b/ArmSmmu4KContext.h
+index 3c2faa4..52949e1 100644
+--- a/ArmSmmu4KContext.h
++++ b/ArmSmmu4KContext.h
+@@ -16,6 +16,9 @@ typedef struct {
+     unsigned asid;          /* 0..65535, ownership managed by the caller. */
+     unsigned coherent_walk; /* Explicit: 1=inner WBWA, 0=outer NC. */
+     unsigned stall_on_fault, continue_after_fault; /* Each 0 or 1. */
++    /* 1: the bank runs one of several lower tables, switched into TTBR0 by its owner (the Adreno CP's CP_SMMU_TABLE_UPDATE or the CPU):
++     * the readback does not compare TTBR0, nor TTBR1 without an upper region. */
++    unsigned ttbr0_switched;
+ } ArmSmmu4KContextConfig;
+ typedef struct {
+     uint32_t cbar, cba2r, tcr, tcr2, mair0, mair1, sctlr, reserved_zero;
+diff --git a/ArmSmmu4KLive.c b/ArmSmmu4KLive.c
+index 5a3137e..634929c 100644
+--- a/ArmSmmu4KLive.c
++++ b/ArmSmmu4KLive.c
+@@ -388,6 +388,7 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
+     if(!r)return ArmSmmu4KArgument;
+     *r=(ArmSmmu4KLiveResult){0};r->must_retain_resources=1;
+     if(!state || !state->prepared || state->poisoned || !context ||
++        (state->detached && (!state->context_offset || !context->ttbr0_switched)) ||
+         !visibility || !visibility->publish_table_page || map>1 || exclusive>map || !change_count ||
+         !budget || budget>1048576 || state->generation==UINT64_MAX)return ArmSmmu4KArgument;
+     ArmSmmu4KResult shape;
+@@ -443,7 +444,7 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
+     /* The context image and faults are observed around the stores of the whole-verification update only, and remembered there; the
+      * caller observes its routes on its own schedule. After it the bank stays the caller's exclusively owned one; each of these
+      * reads is a device register access, and an update observed it five times (int-159: 1.1 ms of a 1.7 ms buffer map). */
+-    const int observed=whole || !state->context_offset;
++    const int observed=!state->detached && (whole || !state->context_offset);
+     if(observed) {
+         status=ArmSmmu4KObserveOwnedContext(io,bank,context,&r->synchronization);
+         if(status!=ArmSmmu4KSuccess)goto poisoned;
+diff --git a/ArmSmmu4KLive.h b/ArmSmmu4KLive.h
+index 8229a89..3fef36c 100644
+--- a/ArmSmmu4KLive.h
++++ b/ArmSmmu4KLive.h
+@@ -22,6 +22,10 @@ typedef struct {
+     unsigned prepared,poisoned;
+     /* The context bank's register offset the last whole-verification update observed its image at; 0 before the first. */
+     uint64_t context_offset;
++    /* 1: a table the bank may not be running while it is updated (ArmSmmu4KContextConfig.ttbr0_switched). Its updates never observe the
++     * bank's image; the caller sets context_offset from the bank's own table before the first one. An unmap invalidates its ASID's
++     * translations as for an installed table. */
++    unsigned detached;
+ } ArmSmmu4KLiveState;
+ typedef struct {
+     void *cookie;
+diff --git a/ArmSmmu4KProgram.c b/ArmSmmu4KProgram.c
+index 92b142a..cbbf376 100644
+--- a/ArmSmmu4KProgram.c
++++ b/ArmSmmu4KProgram.c
+@@ -1,6 +1,11 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "ArmSmmu4KProgram.h"
+ #define FSR_FAULT UINT32_C(0xc00001fe)
++/* Translation, access flag and permission faults and "more than one": a client touched an address it may not. The rest (external abort,
++ * TLB conflict or lock, address size, unsupported upstream, stalled) says something about the SMMU or its tables. */
++#define FSR_CLIENT UINT32_C(0x8000000e)
++volatile uint32_t arm_smmu_4k_client_faults[5];
++volatile uint32_t arm_smmu_4k_clear_client_faults;
+ static int read_image(const ArmSmmu4KIo *io,size_t gr1,size_t cb,unsigned bank,
+     ArmSmmu4KContextImage *v)
+ {
+@@ -150,9 +155,26 @@ ArmSmmu4KStatus ArmSmmu4KObserveOwnedContext(const ArmSmmu4KIo *io,unsigned bank
+     if(read_image(io,gr1,(size_t)r->context_offset,bank,&r->readback))return ArmSmmu4KIoError;
+     r->readback_valid=1;r->enabled=r->readback.sctlr&1;
+     status=ArmSmmu4KValidateContextReadback(&actual,&r->readback);
++    /* While the CP switches TTBR0 the bank can read in between for a few microseconds (UniXNU/ArmSmmu4K bfd6b5f). */
++    for(unsigned retry=0;status==ArmSmmu4KStateMismatch && actual.ttbr0_switched && retry<32;++retry) {
++        if(io->barrier(io->cookie) || read_image(io,gr1,(size_t)r->context_offset,bank,&r->readback))return ArmSmmu4KIoError;
++        r->enabled=r->readback.sctlr&1;
++        status=ArmSmmu4KValidateContextReadback(&actual,&r->readback);
++    }
+     if(status!=ArmSmmu4KSuccess)return status;
+     if(io->read32(io->cookie,(size_t)r->context_offset+0x58,&r->fault_status) || io->barrier(io->cookie))return ArmSmmu4KIoError;
+-    if(r->fault_status&FSR_FAULT)return ArmSmmu4KFault;
++    if(r->fault_status&FSR_FAULT) {
++        /* With continue_after_fault the transaction was ended and the client went on; only the record is left. It is kept for the log and
++         * cleared, as Linux's arm_smmu_context_fault does. Taking it for a broken context locked the GPU for every process after one
++         * stray read of one program (pipa, Weather, 2026-12-25). */
++        const size_t cb=(size_t)r->context_offset;uint32_t word[3];
++        if(!arm_smmu_4k_clear_client_faults || !actual.continue_after_fault || (r->fault_status&FSR_FAULT&~FSR_CLIENT))return ArmSmmu4KFault;
++        for(unsigned i=0;i<3;++i)if(io->read32(io->cookie,cb+0x60+4*i,&word[i]))return ArmSmmu4KIoError;
++        if(io->write32(io->cookie,cb+0x58,r->fault_status) || io->barrier(io->cookie))return ArmSmmu4KIoError;
++        arm_smmu_4k_client_faults[1]=r->fault_status;
++        for(unsigned i=0;i<3;++i)arm_smmu_4k_client_faults[2+i]=word[i];
++        arm_smmu_4k_client_faults[0]=arm_smmu_4k_client_faults[0]+1;
++    }
+     r->phase=8;return ArmSmmu4KSuccess;
+ }
+ 
+@@ -175,6 +197,19 @@ static ArmSmmu4KStatus synchronize(const ArmSmmu4KIo *io,unsigned bank,
+         r->context_offset!=after.context_offset)return ArmSmmu4KStateMismatch;
+     r->phase=9;return ArmSmmu4KSuccess;
+ }
++ArmSmmu4KStatus ArmSmmu4KWriteContextTtbr0(const ArmSmmu4KIo *io,uint64_t context_offset,uint64_t ttbr0,ArmSmmu4KProgramResult *r)
++{
++    if(!r)return ArmSmmu4KArgument;
++    *r=(ArmSmmu4KProgramResult){0};r->must_retain_tables=1;
++    if(!io || !io->write64 || !io->read64 || !io->barrier || !context_offset || (ttbr0&0xfffu) ||
++        context_offset>io->register_bytes || io->register_bytes-context_offset<0x7f8)return ArmSmmu4KArgument;
++    r->context_offset=context_offset;
++    uint64_t readback=0;
++    if(io->barrier(io->cookie) || write64(io,(size_t)context_offset+0x20,ttbr0,r) || io->barrier(io->cookie) ||
++        io->read64(io->cookie,(size_t)context_offset+0x20,&readback))return ArmSmmu4KIoError;
++    if(readback!=ttbr0)return ArmSmmu4KStateMismatch;
++    r->phase=9;return ArmSmmu4KSuccess;
++}
+ ArmSmmu4KStatus ArmSmmu4KSyncContextTlb(const ArmSmmu4KIo *io,uint64_t context_offset,unsigned asid,unsigned all,
+     unsigned budget,ArmSmmu4KProgramResult *r)
+ {
+diff --git a/ArmSmmu4KProgram.h b/ArmSmmu4KProgram.h
+index a8b165e..24cabbb 100644
+--- a/ArmSmmu4KProgram.h
++++ b/ArmSmmu4KProgram.h
+@@ -43,6 +43,10 @@ ArmSmmu4KStatus ArmSmmu4KProgramDisabledContext(const ArmSmmu4KIo *,unsigned ban
+  * exact enabled native4K image and no pending context fault. Does not walk the
+  * physical tables or establish ownership. Readback is a momentary observation;
+  * callers retain resources, quiescence/exclusive lease and fault handling. */
++/* Client faults observed and cleared: how many, then the last one's FSR, FAR (lo, hi) and FSYNR0. */
++extern volatile uint32_t arm_smmu_4k_client_faults[5];
++/* Set by the owner once its client runs; until then every fault is refused. */
++extern volatile uint32_t arm_smmu_4k_clear_client_faults;
+ ArmSmmu4KStatus ArmSmmu4KObserveOwnedContext(const ArmSmmu4KIo *,unsigned bank,
+     const ArmSmmu4KContextConfig *,ArmSmmu4KProgramResult *);
+ /* Publish already cleaned descriptor changes with a real ASID invalidation
+@@ -53,6 +57,8 @@ ArmSmmu4KStatus ArmSmmu4KObserveOwnedContext(const ArmSmmu4KIo *,unsigned bank,
+  * Any failure retains all mappings/resources; success is not a GPU fence. */
+ ArmSmmu4KStatus ArmSmmu4KSynchronizeOwnedContext(const ArmSmmu4KIo *,unsigned bank,
+     const ArmSmmu4KContextConfig *,unsigned poll_budget,ArmSmmu4KProgramResult *);
++/* Installs another lower table (its root with the ASID in bits 63:48) in an owned bank whose masters are idle. */
++ArmSmmu4KStatus ArmSmmu4KWriteContextTtbr0(const ArmSmmu4KIo *,uint64_t context_offset,uint64_t ttbr0,ArmSmmu4KProgramResult *);
+ /* TLBIASID (or, with all set, TLBIALL) and the bounded TLBSYNC of the context bank at context_offset alone: no image or fault
+  * observation. For a caller that observed this owned bank's image at that offset already and keeps it owned (the live updater
+  * between its whole-verification updates). */

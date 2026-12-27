@@ -45,3 +45,13 @@ int boot_log_export_put(u32 generation, u32 total, u32 offset, const void *data,
   (void)size;
   return -4;
 }
+
+// UniXNU main's ArmCpu (2026-12-18, 1e2da72) declares these weak_import, and the arm64e static link cannot leave an undefined weak
+// reference (its authenticated pointer has no target). The sheng XNU patches that define them are not part of the pipa kernel:
+// no platform idle hooks (XNU never calls them, so ArmCpu's idle path stays unused), the panel never reads as "off", the system
+// never reads as sleeping and no GPU render is ever active. Weak, so a real definition replaces them.
+__attribute__((weak)) void *arm64_platform_idle_enter_hook;
+__attribute__((weak)) void *arm64_platform_idle_resume_hook;
+__attribute__((weak)) volatile u32 native_legacy_panel_off;
+__attribute__((weak)) volatile u32 sheng_system_sleeping;
+// sheng_sched_has_active_gpu_render is defined in PipaPlatformSleep.cpp (strong, as ArmCpu's authenticated pointer needs).
