@@ -1,0 +1,30 @@
+# Required firmware inputs: relative path | source | SHA-256 | consumer
+# Paths are relative to .cache/firmware (ignored by Git). No firmware file is part of this repository.
+# "stock ROM" = Xiaomi's own ROM for the Pad 6 (pipa). SHA-256 values are those of the files used on our tablet;
+# another ROM version can differ. A path that starts with - is optional.
+
+# GPU (scripts/build-gop-legacy-display.py; PIPA_GMU_FIRMWARE, PIPA_SQE_FIRMWARE, PIPA_ZAP_FIRMWARE override the paths)
+gpu/a650_gmu.bin | stock ROM vendor/firmware/a650_gmu.bin | df79fa8482fcc7587bb239b9c9e2b24bce4729893b990fe3f82b30da8175b01c | GMU
+gpu/a650_zap.elf | stock ROM vendor/firmware/a650_zap.elf | dd626083ffb51e8272963d22ef6a31317b1f24c16e705dbc731bb657bb4d6ed8 | GPU secure start
+linux-firmware/a650_sqe.fw | linux-firmware qcom/a650_sqe.fw | c863ceac3a823af215205d7803776bfdc68098c2c2a5d2fd05b4aa77cd336b4b | GPU command processor
+
+# Touch (PIPA_TOUCH_FIRMWARE)
+touch/novatek_nt36532_m82_fw_tm.bin | stock ROM novatek_nt36532_m82_fw_tm.bin | 273b099c797938b1008de8df6c07cb56a509a0093210977fc36bbd4997a7b238 | Novatek NT36532
+
+# Wi-Fi (scripts/extract-wifi-firmware.py)
+wifi/ath11k/QCA6390/hw2.0/amss.bin | QCA6390 hw2.0 | dd8d8355b368af77fefd25f7b8d5b66476a042427f98365242973f438577262e | PipaAth11kWifi
+wifi/ath11k/QCA6390/hw2.0/m3.bin | QCA6390 hw2.0 | 936a00c4eb759caa321af63946cb2541bafee19f9066ca1af5dbf94e164ba61b | PipaAth11kWifi
+wifi/ath11k/QCA6390/hw2.0/board-2.bin | packed from the board data files | f348890d4094fc659663849057b8fa19e763693c4d7ec0b0f80dfcfadf6159bf | PipaAth11kWifi
+
+# Bluetooth (scripts/extract-bt-audio-firmware.py)
+bt/htbtfw20.tlv | QCA6390 rampatch | 37293f3583b9ebbbb6e7b5db7f3c8265bf732e4d56e10901a3ea5d93b6cb8968 | PipaBluetooth
+bt/htnv20.bin | QCA6390 NVM | 7357f445b61276093820c8ec4a53e4988be286bbbc728b3e3527c5f146cfc182 | PipaBluetooth
+
+# Speakers (PIPA_AUDIO_ACF)
+audio/aw882xx_acf.bin | stock ROM vendor/firmware/aw882xx_acf.bin | febde0109888bd6fc66823e731001761956f03832162dc0c407ba28131e7fac3 | AW88261 amplifiers
+
+# Video, only for the add-on PipaVenus (scripts/extract-venus-firmware.py)
+-venus/qcom/sm8250/xiaomi/pipa/venus.mbn | stock ROM venus.mdt and venus.b* | b05ff6897c0c7bbfc1b9f5c36e73d413cc3e4fdb2ac75e40f6e3e6ac4c5b1d37 | PipaVenus
+
+# Not copied: the audio DSP image is read at boot from the tablet's own firmware partition (package/FatVolume.c).
+# Cameras: package/CameraSensorTables.h (register lists from the stock ROM) is ignored by Git; without it the cameras stay off.

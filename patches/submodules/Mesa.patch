@@ -1,0 +1,37 @@
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -5180,6 +5180,9 @@
+  * stages we scan the shader to see which components are actually used, and
+  * re-pack the inlocs to eliminate unneeded varyings.
+  */
++/* NativeMetal on A6XX: VS and FS are compiled apart, so no NIR linker compacts the varyings. */
++bool ir3_pack_fs_inlocs = false;
++
+ static void
+ pack_inlocs(struct ir3_context *ctx)
+ {
+@@ -5200,9 +5203,14 @@
+             unsigned j = inloc % 4;
+ 
+             compile_assert(ctx, instr->srcs[0]->flags & IR3_REG_IMMED);
++            /* ir3_merge_rpt() may already have folded consecutive reads: (rptN)bary.f (r)inloc */
++            unsigned rpt = (instr->srcs[0]->flags & IR3_REG_R) ? instr->repeat : 0;
++
+             compile_assert(ctx, i < so->inputs_count);
++            compile_assert(ctx, j + rpt < 4);
+ 
+-            used_components[i] |= 1 << j;
++            for (unsigned n = 0; n <= rpt; n++)
++               used_components[i] |= 1 << (j + n);
+          } else if (instr->opc == OPC_META_TEX_PREFETCH) {
+             for (int n = 0; n < 2; n++) {
+                unsigned inloc = instr->prefetch.input_offset + n;
+@@ -6129,7 +6137,7 @@
+     * transform feedback. Ideally we'd delete this, but a5xx and earlier seem to
+     * be broken without it.
+     */
+-   if (so->type == MESA_SHADER_FRAGMENT && ctx->compiler->gen < 6)
++   if (so->type == MESA_SHADER_FRAGMENT && (ctx->compiler->gen < 6 || ir3_pack_fs_inlocs))
+       pack_inlocs(ctx);
+ 
+    /*
