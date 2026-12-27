@@ -20,9 +20,11 @@
 #include <string.h>
 #include "PipaApr.h"
 #include "PipaAudio.h"
+#include "AudioBoard.h"
 #include "AprWindow.h"
 #include "PipaSound.h"
 #include "ShengAudioAbi.h"
+#include "PipaMic.h"
 
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
@@ -31,23 +33,33 @@ void sheng_audio_service_start(void);
 extern volatile int32_t native_audio_service[8];
 // Line settings: see PipaSound.h. pipa's stock overlay gives sync mode 0, inverted sync and one bit of delay.
 // Sync mode 1, not inverted (AudioBoard.h): with mode 0 two of the four amplifiers lost the clock in silence and none switched (perf48).
-PipaSoundLine pipa_sound_line = {1, 0, 1, 4, 0x3, 2};
+// Four channels, one slot each: with two, the amplifiers on slots 2 and 3 played silence.
+PipaSoundLine pipa_sound_line = {1, 0, 1, 4, 0xf, 4};
+// Slot 0 is bottom left in landscape, 1 top right, 2 bottom right, 3 top left (each heard alone, 2026-12-19), so the
+// "secondary" pair plays the other way round from its stock names.
+uint8_t pipa_sound_speakers[4] = {0, 1, 1, 0};
 }
 
 namespace {
 constexpr uint32_t kRate = SHENG_AUDIO_RATE, kChannels = SHENG_AUDIO_OUT_CHANNELS, kPeriod = SHENG_AUDIO_PERIOD_FRAMES;
-constexpr uint32_t kRing = SHENG_AUDIO_RING_FRAMES, kPeriodBytes = kPeriod * kChannels * 2, kSlots = 8, kInFlight = 4;
+constexpr uint32_t kRing = SHENG_AUDIO_RING_FRAMES, kSlots = 8, kInFlight = 4;
+// macOS plays stereo; the DSP gets one channel per amplifier (front left and right, side left and right).
+constexpr uint32_t kDspBytes = kPeriod * AUD_TDM_SLOTS * 2;
+constexpr uint8_t kDspMap[8] = {1, 2, 4, 5};
+static_assert(kChannels == 2 && kSlots * kDspBytes <= 65536, "DSP buffer layout");
 constexpr uint32_t kLead = 30 * kPeriod, kKeepMs = 5000;
 constexpr uint8_t kCore = 3, kAfe = 4, kAsm = 7, kAdm = 8;
 constexpr uint16_t kPort = 0x9020, kSession = 1 << 8 | 1;
 constexpr uint32_t kBasicResult = 0x110e8, kWriteDone = 0x10d99;
 constexpr unsigned kAnswers = 32;
 
-struct Answer {uint32_t opcode, token, length; uint32_t word[4];};
+struct Answer {uint32_t opcode, token, length; uint32_t word[6];};
 IOLock *gLock;
-Answer gAnswers[kAnswers];
-unsigned gHead, gCount;
-uint32_t gWant, gServing, gToken;
+// The answers for one thread. The recording thread's commands carry kMicToken, so the two threads never take each other's.
+struct Queue {Answer answers[kAnswers]; unsigned head, count; uint32_t token, mark;};
+constexpr uint32_t kMicToken = 0x80000000u;
+Queue gPlay = {{}, 0, 0, 0, 0}, gMic = {{}, 0, 0, 0, kMicToken};
+uint32_t gWant, gServing;
 IOBufferMemoryDescriptor *gControl, *gOut, *gIn;
 ShengAudioControl *gCtl;
 int16_t *gRing;
@@ -71,20 +83,21 @@ void listener(const uint8_t *data, uint32_t length) {
     memcpy(&a.opcode, data + 16, 4);
     a.length = length - header;
     memcpy(a.word, data + header, a.length < sizeof a.word ? a.length : sizeof a.word);
+    Queue &q = a.token & kMicToken ? gMic : gPlay;
     IOLockLock(gLock);
-    if (gCount < kAnswers) {gAnswers[(gHead + gCount++) % kAnswers] = a; IOLockWakeup(gLock, &gCount, true);}
+    if (q.count < kAnswers) {q.answers[(q.head + q.count++) % kAnswers] = a; IOLockWakeup(gLock, &q.count, true);}
     IOLockUnlock(gLock);
 }
 // The next answer, or false after ms (or when a start or stop request arrives).
-bool next(Answer &a, uint32_t ms) {
+bool next(Answer &a, uint32_t ms, Queue &q = gPlay) {
     IOLockLock(gLock);
-    if (!gCount) {
+    if (!q.count) {
         AbsoluteTime deadline;
         clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
-        (void)IOLockSleepDeadline(gLock, &gCount, deadline, THREAD_UNINT);
+        (void)IOLockSleepDeadline(gLock, &q.count, deadline, THREAD_UNINT);
     }
-    const bool got = gCount != 0;
-    if (got) {a = gAnswers[gHead]; gHead = (gHead + 1) % kAnswers; gCount--;}
+    const bool got = q.count != 0;
+    if (got) {a = q.answers[q.head]; q.head = (q.head + 1) % kAnswers; q.count--;}
     IOLockUnlock(gLock);
     return got;
 }
@@ -101,14 +114,14 @@ int send(uint8_t service, uint32_t opcode, const void *payload, uint32_t length,
 void finished(const Answer &a);
 // Sends a command and waits for its answer: a basic result for the opcode, or the given reply.
 bool command(const char *what, uint8_t service, uint32_t opcode, const void *payload, uint32_t length, uint16_t source, uint16_t target,
-             uint32_t reply = 0, Answer *out = nullptr) {
-    const uint32_t token = ++gToken << 8;
+             uint32_t reply = 0, Answer *out = nullptr, Queue &q = gPlay) {
+    const uint32_t token = (++q.token << 8 & ~kMicToken) | q.mark;
     const int rc = send(service, opcode, payload, length, source, target, token);
     if (rc) {IOLog("PipaSound: %s not sent (%d)\n", what, rc); return false;}
     const uint64_t end = nowMs() + 1000;
     Answer a;
     while (nowMs() < end) {
-        if (!next(a, 100)) continue;
+        if (!next(a, 100, q)) continue;
         if (a.opcode == kWriteDone) {finished(a); continue;}
         if (reply && a.opcode == reply) {if (out) *out = a; return true;}
         if (a.opcode == kBasicResult && a.word[0] == opcode) {
@@ -170,7 +183,7 @@ bool openStream() {
     if (!command("stream open", kAsm, 0x10db3, &open, sizeof open, kSession, kSession)) return false;
     const struct __attribute__((packed)) {uint16_t flags, mode, port, port2; uint32_t topology; uint16_t channels, bits; uint32_t rate; uint8_t map[8];}
         device = {0, 1, kPort, 0xffff, 0x10312,   // playback, no processing (Linux v6.6 q6adm.h)
-                  (uint16_t)pipa_sound_line.channels, 16, kRate, {1, 2}};
+                  (uint16_t)pipa_sound_line.channels, 16, kRate, {kDspMap[0], kDspMap[1], kDspMap[2], kDspMap[3]}};
     Answer a;
     if (!command("device open", kAdm, 0x10326, &device, sizeof device, kPort, kPort, 0x10329, &a) || a.word[0]) {
         IOLog("PipaSound: device status %x\n", a.word[0]);
@@ -180,7 +193,7 @@ bool openStream() {
     const struct __attribute__((packed)) {uint32_t matrix, sessions; uint16_t session, devices, device, pad;} route = {0, 1, 1, 1, gCopp, 0};
     if (!command("route", kAdm, 0x10325, &route, sizeof route, 0, 0)) return false;
     const struct __attribute__((packed)) {uint32_t bytes; uint16_t channels, bits; uint32_t rate; uint16_t is_signed, zero; uint8_t map[8];}
-        format = {20, kChannels, 16, kRate, 1, 0, {1, 2}};
+        format = {20, AUD_TDM_SLOTS, 16, kRate, 1, 0, {kDspMap[0], kDspMap[1], kDspMap[2], kDspMap[3]}};
     const uint32_t now[3] = {0, 0, 0};
     return command("stream format", kAsm, 0x10d98, &format, sizeof format, kSession, kSession) &&
            command("stream run", kAsm, 0x10daa, now, sizeof now, kSession, kSession);
@@ -223,18 +236,19 @@ bool setupShared() {
 // Sends period n of the timeline; the frames taken are cleared, so a frame the plug-in did not write in time plays as silence.
 bool submit(uint64_t n) {
     const uint32_t slot = (uint32_t)(n % kSlots), at = (uint32_t)(n * kPeriod % kRing), head = kRing - at < kPeriod ? kRing - at : kPeriod;
-    int16_t *to = reinterpret_cast<int16_t *>(gDsp + slot * kPeriodBytes), *from = gRing + at * kChannels;
-    memcpy(to, from, head * kChannels * 2);
+    int16_t *to = reinterpret_cast<int16_t *>(gDsp + slot * kDspBytes), *from = gRing + at * kChannels;
+    aud_spread_stereo(to, from, head, pipa_sound_speakers);
+    int32_t peak = native_audio_service[7];
+    for (uint32_t i = 0; i < head * kChannels; ++i) {const int32_t v = from[i] < 0 ? -from[i] : from[i]; if (v > peak) peak = v;}
     memset(from, 0, head * kChannels * 2);
     if (head < kPeriod) {
-        memcpy(to + head * kChannels, gRing, (kPeriod - head) * kChannels * 2);
+        aud_spread_stereo(to + head * AUD_TDM_SLOTS, gRing, kPeriod - head, pipa_sound_speakers);
+        for (uint32_t i = 0; i < (kPeriod - head) * kChannels; ++i) {const int32_t v = gRing[i] < 0 ? -gRing[i] : gRing[i]; if (v > peak) peak = v;}
         memset(gRing, 0, (kPeriod - head) * kChannels * 2);
     }
-    int32_t peak = native_audio_service[7];
-    for (uint32_t i = 0; i < kPeriod * kChannels; ++i) {const int32_t v = to[i] < 0 ? -to[i] : to[i]; if (v > peak) peak = v;}
     native_audio_service[7] = peak;
     __asm__ volatile("dsb sy" ::: "memory");
-    const uint32_t write[8] = {(uint32_t)gDspPa + slot * kPeriodBytes, 1, gMapHandle, kPeriodBytes, (uint32_t)n, 0, 0, 0};
+    const uint32_t write[8] = {(uint32_t)gDspPa + slot * kDspBytes, 1, gMapHandle, kDspBytes, (uint32_t)n, 0, 0, 0};
     if (send(kAsm, 0x10dab, write, sizeof write, kSession, kSession, (uint32_t)n)) return false;
     gInFlight++;
     return true;
@@ -290,6 +304,148 @@ void stopOutput() {
     IOLog("PipaSound: stopped after %llu periods, %u resyncs, peak %d\n", played, gCtl->out_late, native_audio_service[7]);
 }
 
+// ---- recording: the microphone (PipaMic.h) through the DSP's codec port, a session and device of its own ----
+constexpr uint16_t kMicPort = 0xb037, kMicSession = 2 << 8 | 1;     // TX_CODEC_DMA_TX_3
+constexpr uint32_t kReadDone = 0x10d9a, kReads = 8, kMicBytes = kPeriod * 2, kMicOffset = 65536;
+constexpr uint32_t kMicSettle = 12;                                 // periods recorded as silence while the converter settles
+uint32_t gVotes[2], gMicMap, gMicVoted;
+uint16_t gMicCopp = 0xffff;
+bool gMicClocks, gMicPortOn, gMicOpen, gMicHardware;
+uint8_t *gMicDsp;
+uint64_t gMicPeriods;
+
+bool micCommand(const char *what, uint8_t service, uint32_t opcode, const void *payload, uint32_t length, uint16_t source, uint16_t target,
+                uint32_t reply = 0, Answer *out = nullptr) {
+    return command(what, service, opcode, payload, length, source, target, reply, out, gMic);
+}
+bool micClock(uint32_t id, uint32_t hz) {
+    const struct __attribute__((packed)) {
+        uint32_t bytes, low, high, handle, module, parameter; uint16_t size, zero;
+        uint32_t version, id, hz; uint16_t attribute, root; uint32_t enable;
+    } p = {12 + 20, 0, 0, 0, 0x1028f, 0x10290, 20, 0, 1, id, hz, 1, 0, hz ? 1u : 0u};
+    return micCommand("microphone clock", kAfe, 0x100f3, &p, sizeof p, 0, 0);
+}
+bool readPeriod(uint32_t slot) {
+    const uint32_t read[5] = {(uint32_t)gDspPa + kMicOffset + slot * kMicBytes, 1, gMicMap, kMicBytes, slot};
+    for (unsigned i = 0; i < 20; ++i) {     // the channel takes eight packets at a time, playback's included
+        if (!send(kAsm, 0x10dac, read, sizeof read, kMicSession, kMicSession, kMicToken | slot)) return true;
+        IOSleep(1);
+    }
+    return false;
+}
+void stopInput() {
+    __atomic_and_fetch(&gCtl->state, ~ShengAudioInputRunning, __ATOMIC_ACQ_REL);
+    if (gMicOpen) {
+        (void)micCommand("recording pause", kAsm, 0x10bd3, nullptr, 0, kMicSession, kMicSession);
+        (void)micCommand("recording flush", kAsm, 0x10bce, nullptr, 0, kMicSession, kMicSession);
+        (void)micCommand("recording close", kAsm, 0x10bcd, nullptr, 0, kMicSession, kMicSession);
+    }
+    if (gMicCopp != 0xffff) (void)micCommand("microphone device close", kAdm, 0x10327, nullptr, 0, kMicPort, gMicCopp);
+    const uint16_t port[2] = {kMicPort, 0};
+    if (gMicPortOn) (void)micCommand("microphone port stop", kAfe, 0x100e6, port, 4, 0, 0);
+    if (gMicHardware) pipa_mic::off();
+    if (gMicClocks) {(void)micClock(0x30d, 0); (void)micClock(0x30c, 0);}
+    for (; gMicVoted; --gMicVoted) {
+        const uint32_t vote[2] = {gMicVoted + 2, gVotes[gMicVoted - 1]};
+        (void)micCommand("microphone power off", kAfe, 0x100f6, vote, sizeof vote, 0, 0);
+    }
+    gMicCopp = 0xffff;
+    gMicOpen = gMicPortOn = gMicHardware = gMicClocks = false;
+}
+bool startInput() {
+    if (pipa_apr_map()) return false;
+    PipaAprInfo info;
+    pipa_apr_info(&info);
+    gDspPa = info.buffer_pa;
+    gMicDsp = static_cast<uint8_t *>(pipa_apr_buffer()) + kMicOffset;
+    Answer a;
+    if (!gMicMap) {
+        const struct __attribute__((packed)) {uint16_t pool, regions; uint32_t flags, low, high, bytes;} p = {3, 1, 0, (uint32_t)gDspPa + kMicOffset, 1, 65536};
+        if (!micCommand("microphone buffer", kAsm, 0x10d92, &p, sizeof p, kMicSession, 0, 0x10d93, &a) || !a.word[0]) return false;
+        gMicMap = a.word[0];
+    }
+    // The registers behind PipaMic.h answer only with both votes (macro 3, codec 4) and both clocks held.
+    for (; gMicVoted < 2; ++gMicVoted) {
+        const struct __attribute__((packed)) {uint32_t block; char name[8];} vote = {gMicVoted + 3, {'p', 'i', 'p', 'a'}};
+        if (!micCommand("microphone power", kAfe, 0x100f4, &vote, sizeof vote, 0, 0, 0x100f5, &a)) return false;
+        gVotes[gMicVoted] = a.word[0];
+    }
+    gMicClocks = true;
+    if (!micClock(0x30c, 19200000) || !micClock(0x30d, 19200000)) return false;
+    gMicHardware = true;
+    if (!pipa_mic::on()) return false;
+    const struct __attribute__((packed)) {
+        uint16_t port, bytes; uint32_t low, high, handle, module, parameter; uint16_t size, zero;
+        uint32_t version, rate; uint16_t bits, format, channels, mask;
+    } line = {kMicPort, 12 + 16, 0, 0, 0, 0x1020c, 0x102b8, 16, 0, 1, kRate, 16, 0, 1, 1};
+    const uint16_t port[2] = {kMicPort, 0};
+    if (!micCommand("microphone port", kAfe, 0x100ef, &line, sizeof line, 0, 0)) return false;
+    gMicPortOn = true;
+    if (!micCommand("microphone port start", kAfe, 0x100e5, port, 4, 0, 0)) return false;
+    const struct __attribute__((packed)) {uint32_t flags, source, topology, format; uint16_t bits, zero;} open = {0, 0, 0x10c68, 0x10da5, 16, 0};
+    if (!micCommand("recording open", kAsm, 0x10db4, &open, sizeof open, kMicSession, kMicSession)) return false;
+    gMicOpen = true;
+    const struct __attribute__((packed)) {uint16_t flags, mode, port, port2; uint32_t topology; uint16_t channels, bits; uint32_t rate; uint8_t map[8];}
+        device = {0, 2, kMicPort, 0xffff, 0x10312, 1, 16, kRate, {3}};
+    if (!micCommand("microphone device open", kAdm, 0x10326, &device, sizeof device, kMicPort, kMicPort, 0x10329, &a) || a.word[0]) return false;
+    gMicCopp = (uint16_t)a.word[1];
+    const struct __attribute__((packed)) {uint32_t matrix, sessions; uint16_t session, devices, device, pad;} route = {1, 1, 2, 1, gMicCopp, 0};
+    const struct __attribute__((packed)) {uint32_t parameter, size, frames, bytes; uint16_t channels, bits; uint32_t rate; uint16_t is_signed, zero; uint8_t map[8];}
+        format = {0x10da3, 28, 0, 20, 1, 16, kRate, 1, 0, {3}};
+    const uint32_t now[3] = {0, 0, 0};
+    if (!micCommand("microphone route", kAdm, 0x10325, &route, sizeof route, 0, 0) ||
+        !micCommand("recording format", kAsm, 0x10c10, &format, sizeof format, kMicSession, kMicSession) ||
+        !micCommand("recording run", kAsm, 0x10daa, now, sizeof now, kMicSession, kMicSession)) return false;
+    memset(gIn->getBytesNoCopy(), 0, kRing * SHENG_AUDIO_IN_CHANNELS * 2);
+    gMicPeriods = 0;
+    // After the run: the DSP never returned a buffer that was handed over before it.
+    for (uint32_t i = 0; i < kReads; ++i) if (!readPeriod(i)) return false;
+    __atomic_or_fetch(&gCtl->state, ShengAudioInputRunning, __ATOMIC_ACQ_REL);
+    return true;
+}
+// One buffer from the DSP: into the ring at the shared timeline. The first ends now; later ones follow without a gap unless the two clocks
+// have moved more than three periods apart.
+void recorded(const Answer &a) {
+    const uint32_t slot = a.token & 0xff, bytes = a.word[4];
+    if (slot >= kReads || a.word[0] || bytes > kMicBytes) {IOLog("PipaMic: buffer %u status %x, %u bytes\n", slot, a.word[0], bytes); return;}
+    const uint32_t frames = bytes / 2;
+    const uint64_t now = framesNow(), end = gCtl->in_written + frames;
+    uint64_t at = gCtl->in_written;
+    const int64_t apart = (int64_t)(now - end);
+    if (!gMicPeriods || apart > 3 * (int64_t)kPeriod || apart < -3 * (int64_t)kPeriod) {
+        if (gMicPeriods) gCtl->in_late = gCtl->in_late + 1;
+        at = now > frames ? now - frames : 0;
+    }
+    int16_t *ring = static_cast<int16_t *>(gIn->getBytesNoCopy());
+    const int16_t *from = reinterpret_cast<const int16_t *>(gMicDsp + slot * kMicBytes);
+    for (uint32_t i = 0; i < frames; ++i) ring[(at + i) % kRing] = gMicPeriods < kMicSettle ? (int16_t)0 : from[i];
+    gMicPeriods++;
+    gCtl->in_frames = gCtl->in_frames + frames;
+    __atomic_store_n(&gCtl->in_written, at + frames, __ATOMIC_RELEASE);
+    if (!readPeriod(slot)) IOLog("PipaMic: buffer %u not given back\n", slot);
+}
+void micThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "pipa microphone");
+    uint64_t last = 0, retry = 0;
+    bool running = false;
+    for (;;) {
+        const bool want = __atomic_load_n(&gWant, __ATOMIC_ACQUIRE) & ShengAudioInputRunning;
+        if (want && !running && nowMs() >= retry) {
+            running = startInput();
+            last = nowMs();
+            IOLog("PipaMic: %s\n", running ? "recording" : "could not start");
+            if (!running) {stopInput(); retry = nowMs() + 5000;}
+        } else if (running && (!want || nowMs() - last > 2000)) {
+            if (want) {IOLog("PipaMic: the DSP stopped sending samples\n"); retry = nowMs() + 2000;}
+            stopInput();
+            running = false;
+            IOLog("PipaMic: stopped after %llu periods, %u resyncs\n", gMicPeriods, gCtl->in_late);
+        }
+        Answer a;
+        if (next(a, running ? 100 : 1000, gMic) && running && a.opcode == kReadDone) {last = nowMs(); recorded(a);}
+    }
+}
+
 void soundThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "pipa sound");
     PipaAprInfo info = {};
@@ -308,12 +464,15 @@ void soundThread(void *, wait_result_t) {
     if (!handle) return;
     pipa_sound_static_init();
     if (OSMetaClass::postModLoad(handle)) return;
-    __atomic_store_n(&gCtl->state, (uint32_t)ShengAudioOutputReady, __ATOMIC_RELEASE);
+    thread_t mic;
+    const bool input = kernel_thread_start(micThread, nullptr, &mic) == KERN_SUCCESS;
+    if (input) thread_deallocate(mic);
+    __atomic_store_n(&gCtl->state, (uint32_t)ShengAudioOutputReady | (input ? (uint32_t)ShengAudioInputReady : 0u), __ATOMIC_RELEASE);
     __atomic_store_n(&gServing, 1u, __ATOMIC_RELEASE);
     sheng_audio_service_start();
     IOLog("PipaSound: service %d\n", native_audio_service[0]);
     // adsp=4: the speakers follow playback from boot, at -30 dB below full scale (the owner's approval of 2026-12-11; no
-    // louder without a new one). A fault or a lost clock switches them off until the next boot or "amp on".
+    // louder without a new one). A fault switches them off until the next boot or "amp on"; a lost clock is retried.
     uint32_t stage = 0;
     if (PE_parse_boot_argn("adsp", &stage, sizeof stage) && stage >= 4u) {
         const int setup = pipa_audio_amps("setup", 0), check = setup ? setup : pipa_audio_amps("check", 0), armed = setup ? setup : pipa_audio_amps("on", 240);
@@ -350,9 +509,12 @@ extern "C" int sheng_audio_request(uint32_t selector) {
     if (!__atomic_load_n(&gServing, __ATOMIC_ACQUIRE)) return -1;
     if (selector == ShengAudioStartOutput) __atomic_or_fetch(&gWant, (uint32_t)ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
     else if (selector == ShengAudioStopOutput) __atomic_and_fetch(&gWant, ~(uint32_t)ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
-    else if (selector != ShengAudioStopInput) return -1;     // there is no capture path yet
+    else if (selector == ShengAudioStartInput) __atomic_or_fetch(&gWant, (uint32_t)ShengAudioInputRunning, __ATOMIC_ACQ_REL);
+    else if (selector == ShengAudioStopInput) __atomic_and_fetch(&gWant, ~(uint32_t)ShengAudioInputRunning, __ATOMIC_ACQ_REL);
+    else return -1;
     IOLockLock(gLock);
-    IOLockWakeup(gLock, &gCount, false);
+    IOLockWakeup(gLock, &gPlay.count, false);
+    IOLockWakeup(gLock, &gMic.count, false);
     IOLockUnlock(gLock);
     return 0;
 }

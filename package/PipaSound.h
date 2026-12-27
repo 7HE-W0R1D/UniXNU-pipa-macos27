@@ -9,6 +9,8 @@ extern "C" {
  * frame, mask of the slots we drive, channels. Read each time playback starts. */
 typedef struct {uint16_t sync_mode, invert, delay, slots; uint32_t mask, channels;} PipaSoundLine;
 extern PipaSoundLine pipa_sound_line;
+/* What each of the four slots (one per amplifier) plays: 0 left, 1 right, 2 nothing. Read for every period. */
+extern uint8_t pipa_sound_speakers[4];
 int pipa_sound_start(void);
 #ifdef __cplusplus
 }

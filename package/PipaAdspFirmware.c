@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// From UniXNU-sheng package/AdspFirmware.c (632d260), renamed only.
-// From UniXNU-sheng package/AdspFirmware.c (632d260), renamed only.
+// From UniXNU-sheng package/AdspFirmware.c (632d260), renamed, plus a lock for two callers.
 // Firmware files for the remote processors (they are never part of the build), from one of two places:
 // - "modem:NAME": the device's own split image NAME.b00, NAME.b01, ... in /image of its firmware partition (modem_a, else modem_b), a
 //   FAT volume read in place through the UFS driver (read only; nothing is installed and the boot image does not grow);
 // - any other path: a file on a mounted volume (such as adsp.mbn installed by the owner below /private/var/firmware), read through VFS.
-// Plain reads on the caller's thread: the ADSP thread is the only caller and it runs no interrupt work, so a slow read only delays that
-// bring-up.
+// Plain reads on the caller's thread: the audio and the sensor processor's threads, which run no interrupt work, so a slow read only delays
+// that bring-up. They share the volume and its one-block cache, so one modem_lock covers each open and each read.
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
@@ -14,6 +13,7 @@
 #include <sys/uio.h>
 #include <sys/fcntl.h>
 #include <sys/kauth.h>
+#include <kern/locks.h>
 #include <IOKit/IOLib.h>
 #include "FatVolume.h"
 #include "QcomMdt.h"
@@ -32,6 +32,8 @@ struct partition {
     uint64_t cached;  // block in block (UINT64_MAX: none)
     uint8_t block[4096];
 };
+static LCK_GRP_DECLARE(modem_grp, "unixnu.dspfw");
+static LCK_MTX_DECLARE(modem_lock, &modem_grp);
 static struct partition *gPart;
 static FatVolume *gVolume;
 
@@ -132,7 +134,9 @@ int pipa_adsp_fw_open(const char *path, void **handle, uint64_t *size)
     struct pipa_adsp_fw *fw = IOMallocType(struct pipa_adsp_fw);
     int error;
     if (!strncmp(path, "modem:", 6)) {
+        lck_mtx_lock(&modem_lock);
         error = openModem(path + 6, &fw->modem, size);
+        lck_mtx_unlock(&modem_lock);
     } else {
         vfs_context_t ctx = vfs_context_kernel();
         struct vnode_attr va;
@@ -157,7 +161,12 @@ int pipa_adsp_fw_open(const char *path, void **handle, uint64_t *size)
 int pipa_adsp_fw_read(void *handle, uint64_t offset, void *to, size_t length)
 {
     struct pipa_adsp_fw *fw = handle;
-    if (fw->modem) return qcom_mdt_split_read(&fw->modem->split, pieceRead, fw->modem, offset, to, length) ? EIO : 0;
+    if (fw->modem) {
+        lck_mtx_lock(&modem_lock);
+        const int rc = qcom_mdt_split_read(&fw->modem->split, pieceRead, fw->modem, offset, to, length);
+        lck_mtx_unlock(&modem_lock);
+        return rc ? EIO : 0;
+    }
     vfs_context_t ctx = vfs_context_kernel();
     uint8_t *out = (uint8_t *)to;
     while (length) {

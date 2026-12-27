@@ -141,7 +141,7 @@ struct aud_amp_desc {
     uint8_t  index;
     uint8_t  i2c_bus;       // 1 = i2c1 (QUP0 SE1), 3 = i2c3 (QUP0 SE3)
     uint8_t  i2c_addr;      // 7-bit I2C address
-    uint8_t  channel;       // awinic,audio-channel
+    uint8_t  channel;       // stock dtbo "sound-channel": the tuning table (ACF device) and the TDM slot of this amp
     uint8_t  rx_slot;       // TDM rx_slot (0 or 1)
     uint16_t reset_gpio;    // active-high TLMM GPIO
     uint16_t int_gpio;      // TLMM IRQ GPIO
@@ -157,11 +157,22 @@ static const uint16_t kAwStockI2sCtrl[4][3] = {
     { 0x38E8u, 0x3333u, 0x00F7u },
 };
 
+// The line carries one 32-bit slot per amplifier, numbered by "sound-channel": 0 primary left, 1 primary right,
+// 2 secondary left, 3 secondary right. Stock sends four channels (mixer_paths_overlay_static.xml).
+#define AUD_TDM_SLOTS           4u
+#define AUD_SPEAKER_SILENT      2u              // a map entry: 0 = left, 1 = right, 2 = nothing
+// Spreads interleaved stereo frames over the four slots; map[slot] says which side each slot plays.
+static inline void aud_spread_stereo(int16_t *to, const int16_t *from, size_t frames, const uint8_t map[AUD_TDM_SLOTS]) {
+    for (size_t f = 0; f < frames; ++f)
+        for (unsigned s = 0; s < AUD_TDM_SLOTS; ++s)
+            to[f * AUD_TDM_SLOTS + s] = map[s] < AUD_SPEAKER_SILENT ? from[f * 2u + map[s]] : (int16_t)0;
+}
+
 static const struct aud_amp_desc kPipaAmps[AUD_AMP_COUNT] = {
-    { 0u, 1u, 0x36u, 0u, 1u, 144u, 129u, "aw88261_pr" }, // top-right (landscape)
-    { 1u, 1u, 0x37u, 1u, 1u,  62u,  67u, "aw88261_sl" }, // bottom-right (landscape)
-    { 2u, 3u, 0x34u, 2u, 0u,   6u,   7u, "aw88261_pl" }, // left-1 (landscape)
-    { 3u, 3u, 0x35u, 3u, 0u,  78u,  92u, "aw88261_sr" }, // left-2 (landscape)
+    { 0u, 1u, 0x36u, 1u, 1u, 144u, 129u, "aw88261_pr" }, // top-right (landscape)
+    { 1u, 1u, 0x37u, 2u, 1u,  62u,  67u, "aw88261_sl" }, // bottom-right (landscape)
+    { 2u, 3u, 0x34u, 0u, 0u,   6u,   7u, "aw88261_pl" }, // bottom-left (landscape)
+    { 3u, 3u, 0x35u, 3u, 0u,  78u,  92u, "aw88261_sr" }, // top-left (landscape)
 };
 
 // AW88261 register map and bitfields (Linux mainline sound/soc/codecs/aw88261.h).

@@ -131,6 +131,21 @@ int main(void) {
     for (unsigned i = 0; i < 4u; ++i)
         for (unsigned j = i + 1u; j < 4u; ++j) CHECK(kAwStockI2sCtrl[i][1] != kAwStockI2sCtrl[j][1]);
     for (unsigned i = 0; i < AUD_AMP_COUNT; ++i) CHECK(kPipaAmps[i].index < 4u);
+    {   // Stock dtbo "sound-channel" by I2C address, each used once; stereo spread over the four slots.
+        unsigned used = 0;
+        for (unsigned i = 0; i < AUD_AMP_COUNT; ++i) {
+            const uint8_t a = kPipaAmps[i].i2c_addr, want = a == 0x34u ? 0u : a == 0x36u ? 1u : a == 0x37u ? 2u : 3u;
+            CHECK(kPipaAmps[i].channel == want);
+            used |= 1u << kPipaAmps[i].channel;
+        }
+        CHECK(used == 0xfu);
+        const int16_t stereo[4] = {10, 20, 30, 40};
+        const uint8_t map[AUD_TDM_SLOTS] = {0, 1, AUD_SPEAKER_SILENT, 0};
+        int16_t quad[9] = {0, 0, 0, 0, 0, 0, 0, 0, 77};
+        aud_spread_stereo(quad, stereo, 2u, map);
+        const int16_t want[9] = {10, 20, 0, 10, 30, 40, 0, 30, 77};
+        CHECK(memcmp(quad, want, sizeof want) == 0);
+    }
     {   // The DSP's window: only the buffer is mapped, and packet headers of both lengths are found.
         static uint64_t t[APR_WINDOW_TABLES / 8u];
         const uint64_t tpa = 0x1a0000000ull, bpa = 0x234560000ull;

@@ -17,6 +17,9 @@
 #include "AprWindow.h"
 #include "UsbHostBoard.h"
 
+extern "C" void pipa_dsp_smem_lock(void);      // PipaAdsp.cpp
+extern "C" void pipa_dsp_smem_unlock(void);
+
 namespace {
 constexpr uint64_t kAppsSmmu = 0x15000000, kAppsSmmuSize = 0xd0000;
 constexpr uint16_t kAudioStream = 0x1801;
@@ -123,7 +126,9 @@ static int mapLocked(void) {
     }
     void *base = reinterpret_cast<void *>(gSmmuMap->getVirtualAddress());
     const usbh_smmu_coherent_io io = {base, smmuRd, smmuWr, [](void *, unsigned us) {IODelay(us);}};
+    pipa_dsp_smem_lock();       // the audio and sensor processors each take a free stream slot and bank
     const usbh_smmu_coherent_plan plan = usbh_smmu_configure_coherent(&io, kAudioStream, tablesPa);
+    pipa_dsp_smem_unlock();
     gInfo.smmu = plan.error;
     if (!plan.error) smmuWr(base, (plan.pages + plan.bank) * 4096u + USBH_SMMU_CB_MAIR0, APR_WINDOW_MAIR0);   // the DSP reads nothing before this returns
     IOLog("PipaApr: stream %x slot %u bank %u: %s\n", kAudioStream, plan.slot, plan.bank, plan.error ? plan.error : "translated");

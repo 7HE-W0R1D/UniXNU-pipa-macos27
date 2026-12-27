@@ -35,7 +35,35 @@ int pipa_adsp_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void pipa_adsp_fw_close(void *handle);
 }
 
+#ifndef PIPA_DSP_SLPI
+#define PIPA_DSP_TAG "PipaAdsp"
+#define PIPA_DSP_IPCC QCOM_IPCC_CLIENT_LPASS
+#define PIPA_DSP_NAME "adsp"
+#define PIPA_DSP_ARG "adsp"
+#define PIPA_DSP_FILE "modem:adsp"
+#endif
+
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+
+// ---- what the two processors share (this file is compiled a second time by PipaSlpi.cpp) ----
+// One IPCC line and one RSC line with one handler each, one AOP mailbox, one TCS and one vote per rail. A processor owns the last three
+// from its AOSS message until its rails are handed over (pipa_dsp_take / _give); answers of the AOP and the RSC go to the owner only. A
+// rail vote is dropped once neither processor wants it.
+struct PipaDspPort {void (*doorbell)(uint32_t signal); void (*aop)(); void (*rsc)();};
+extern "C" {
+int pipa_dsp_attach(unsigned who, uint32_t client, const PipaDspPort *port);   // who: 0 audio, 1 sensors
+void pipa_dsp_take(unsigned who);
+void pipa_dsp_give(unsigned who);
+int pipa_dsp_rails(unsigned who, int want);                                   // owner only; returns whether anyone wants the rails
+void pipa_dsp_smem_lock(void);
+void pipa_dsp_smem_unlock(void);
+void pipa_dsp_shared_init(void);
+}
+#ifdef PIPA_DSP_SLPI
+static constexpr unsigned kWho = 1;
+#else
+static constexpr unsigned kWho = 0;
+#endif
 // [0] stage (see Stage; negative: the step that failed), [1] last error, [2] IPCC interrupts, [3] the DSP's slave-kernel bits (-1 no
 // item), [4] items (bit 0 SMP2P in 443, 1 out 429, 2 GLINK 478, 3 479, 4 480, 8 our partition, 9 global partition), [5] QMP state | AOSS
 // link bits << 8, [6] RSC DRV id, [7] adsp.mbn KiB, [8] ms from the start call to "ready", [9] GLINK messages in, [10] out, [11] channels
@@ -50,8 +78,13 @@ enum Stage {
 };
 constexpr uint64_t kSmem = 0x80900000, kSmemSize = 0x200000, kMutex = 0x1f40000 + 3 * 0x1000, kIpcc = 0x408000, kAoss = 0xc300000;
 constexpr uint64_t kRscDrv = 0x18220000, kRscTcs = 0xd00, kCmdDb = 0x80860000, kCmdDbSize = 0x20000;
+#ifdef PIPA_DSP_SLPI   // PipaSlpi.cpp: qcom,ssc@5c00000, pil_slpi_region@88c00000, qcom,smp2p-dsps of the same devicetree
+constexpr uint64_t kAdspBase = 0x88c00000, kAdspSize = 0x2f00000;
+constexpr uint32_t kPasAdsp = 12, kRemotePid = 3, kItemIn = 481, kItemOut = 430, kItemCrash = 424;
+#else
 constexpr uint64_t kAdspBase = 0x8bb00000, kAdspSize = 0x2500000;
 constexpr uint32_t kPasAdsp = 1, kRemotePid = 2, kItemIn = 443, kItemOut = 429, kItemCrash = 423;
+#endif
 constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
 constexpr uint32_t kSpiIpcc = 229, kSpiRsc = 5;
 constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
@@ -71,10 +104,10 @@ uint32_t rd(const Window &w, uint64_t at) {return *reinterpret_cast<volatile uin
 void wr(const Window &w, uint64_t at, uint32_t value) {*reinterpret_cast<volatile uint32_t *>(w.va + at) = value; __asm__ volatile("dsb sy" ::: "memory");}
 void fail(int step, int error) {
     native_adsp_stats[1] = error; native_adsp_stats[0] = -step;
-    IOLog("PipaAdsp: step %d FAILED: %d (scm %x/%x, slave %x)\n", step, error, native_adsp_stats[13], native_adsp_stats[14], native_adsp_stats[3]);
+    IOLog(PIPA_DSP_TAG ": step %d FAILED: %d (scm %x/%x, slave %x)\n", step, error, native_adsp_stats[13], native_adsp_stats[14], native_adsp_stats[3]);
 }
 void stage(int value) {
-    if (native_adsp_stats[0] != value) IOLog("PipaAdsp: step %d\n", value);
+    if (native_adsp_stats[0] != value) IOLog(PIPA_DSP_TAG ": step %d\n", value);
     native_adsp_stats[0] = value;
 }
 void note(const char *prefix, const char *text) {
@@ -83,7 +116,7 @@ void note(const char *prefix, const char *text) {
     for (size_t i = 0; text[i] && at < sizeof native_adsp_text - 1; ++i) native_adsp_text[at++] = text[i];
     native_adsp_text[at] = 0;
     static unsigned said;
-    if (said++ < 24) IOLog("PipaAdsp: %s\n", native_adsp_text);
+    if (said++ < 24) IOLog(PIPA_DSP_TAG ": %s\n", native_adsp_text);
 }
 
 Window gSmemW, gMutex, gIpcc, gAoss, gRsc;
@@ -124,27 +157,24 @@ void wake(uint32_t bits) {
 }
 
 // ---- interrupts: acknowledge, record, wake ----
-void ipccIrq(void *) {
-    uint32_t bits = 0;
-    for (unsigned n = 0; n < 32; ++n) {
-        const uint32_t id = rd(gIpcc, QCOM_IPCC_RECV_ID);
-        if (id == QCOM_IPCC_NONE) break;
-        wr(gIpcc, QCOM_IPCC_RECV_CLEAR, id);
-        if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P)) bits |= kEvSmp2p;
-        else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvGlink;
-        else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvAop;
-    }
+void onDoorbell(uint32_t signal) {
     native_adsp_stats[2] = native_adsp_stats[2] + 1;
-    if (bits) wake(bits);
+#ifdef PIPA_DSP_SLPI
+    native_adsp_stats[2] = native_adsp_stats[2] + 0x10000;   // upper half: doorbells of the processor itself
+#endif
+    if (signal == QCOM_IPCC_SIGNAL_SMP2P) wake(kEvSmp2p);
+    else if (signal == QCOM_IPCC_SIGNAL_GLINK_QMP) wake(kEvGlink);
 }
-void rscIrq(void *) {
-    const uint32_t status = rd(gRsc, kRscTcs + gLayout.irq_status) & gRscIrqBits;
-    if (!status) return;
-    wr(gRsc, kRscTcs + gLayout.irq_clear, status);
-    __atomic_fetch_or(&gRscDone, status, __ATOMIC_RELEASE);
+void onAop() {native_adsp_stats[2] = native_adsp_stats[2] + 1; wake(kEvAop);}
+void onRsc() {
+    // The shared handler has acknowledged TCS 1, the only one either processor sends through.
+    __atomic_fetch_or(&gRscDone, gRscIrqBits, __ATOMIC_RELEASE);
     native_adsp_stats[15] = native_adsp_stats[15] + (1 << 16);
     wake(kEvRsc);
 }
+bool gOwner;    // this processor holds the shared mailbox and votes (its thread only)
+void take() {if (!gOwner) {pipa_dsp_take(kWho); gOwner = true;}}
+void give() {if (gOwner) {gOwner = false; pipa_dsp_give(kWho);}}
 
 // Waits for an event up to ms milliseconds; returns the event bits (0: the deadline passed).
 uint32_t waitEvents(uint32_t ms) {
@@ -159,20 +189,22 @@ uint32_t waitEvents(uint32_t ms) {
 
 void ring(uint32_t client, uint32_t signal) {wr(gIpcc, QCOM_IPCC_SEND, qcom_ipcc_id(client, signal));}
 void kickAop(void *) {ring(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP);}
-void kickGlink(void *) {ring(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP);}
-void kickSmp2p() {ring(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P);}
+void kickGlink(void *) {ring(PIPA_DSP_IPCC, QCOM_IPCC_SIGNAL_GLINK_QMP);}
+void kickSmp2p() {ring(PIPA_DSP_IPCC, QCOM_IPCC_SIGNAL_SMP2P);}
 
 // ---- SMEM helpers (allocation under the TCSR hardware mutex) ----
 bool lockSmem() {
+    pipa_dsp_smem_lock();   // the hardware mutex only tells processors apart, not our two threads
     // The mutex is held only for the few writes of one allocation by whichever processor has it; it is tried a bounded number of times.
     for (unsigned i = 0; i < 1000; ++i) {
         wr(gMutex, 0, 1);
         if (rd(gMutex, 0) == 1) return true;
         IODelay(10);
     }
+    pipa_dsp_smem_unlock();
     return false;
 }
-void unlockSmem() {wr(gMutex, 0, 0);}
+void unlockSmem() {wr(gMutex, 0, 0); pipa_dsp_smem_unlock();}
 int allocItem(uint16_t item, uint32_t size) {
     if (!lockSmem()) return -16;
     const int rc = qcom_smem_alloc(&gSmem, &gPart, item, size);
@@ -241,7 +273,16 @@ int gTcs = -1;
 // Votes both rails to the given ARC index pair through active TCS 1 and waits up to 100 ms for its done interrupt. The active TCSs are 0
 // to 2 (tcs-config lists the active type first); the WiFi bring-up sends through TCS 0, so the two never share one. A request whose done
 // interrupt is not seen still counts (bit 15 of [15]): the WiFi rails show such requests take effect.
+int voteOwned(uint32_t lcx, uint32_t lmx);
 int vote(uint32_t lcx, uint32_t lmx) {
+    const bool had = gOwner;        // a late handover comes after start() gave the mailbox and votes back
+    take();
+    const int any = pipa_dsp_rails(kWho, lcx || lmx);
+    const int rc = !lcx && !lmx && any ? 0 : voteOwned(lcx, lmx);    // the other processor still needs the rails
+    if (!had) give();
+    return rc;
+}
+int voteOwned(uint32_t lcx, uint32_t lmx) {
     if (gTcs < 0) {
         if (!rd(gRsc, kRscTcs + gLayout.tcs_stride * 1 + gLayout.status)) return -16;  // another vote of this kernel is in TCS 1
         gTcs = 1;
@@ -478,29 +519,32 @@ void pumpSends() {
 // ---- the bring-up ----
 bool gIrq;
 bool attachIrqs() {
-    if (!armcpu_spi_attach) return false;
-    int rc = 0;
-    for (unsigned tries = 0;; ++tries) {  // the GIC driver may not have started yet (as ButtonProbe found)
-        rc = armcpu_spi_attach(32 + kSpiIpcc, false, ipccIrq, nullptr, nullptr, nullptr);
-        if (rc != kIOReturnNotReady || tries == 240) break;
-        IOSleep(250);
-    }
+    if (gIrq) return true;
+    static const PipaDspPort port = {onDoorbell, onAop, onRsc};
+    const int rc = pipa_dsp_attach(kWho, PIPA_DSP_IPCC, &port);
     if (rc) {fail(StDoorbells, rc); return false;}
-    if (armcpu_spi_attach(32 + kSpiRsc, false, rscIrq, nullptr, nullptr, nullptr)) native_adsp_stats[15] |= 0x80 << 16;
-    const uint32_t enable[3] = {qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P),
-                                qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP),
+    const uint32_t enable[3] = {qcom_ipcc_id(PIPA_DSP_IPCC, QCOM_IPCC_SIGNAL_SMP2P), qcom_ipcc_id(PIPA_DSP_IPCC, QCOM_IPCC_SIGNAL_GLINK_QMP),
                                 qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP)};
-    for (uint32_t id : enable) wr(gIpcc, QCOM_IPCC_RECV_ENABLE, id);
+    for (uint32_t id : enable)
+        wr(gIpcc, QCOM_IPCC_RECV_ENABLE, id);
     gIrq = true;
     return true;
 }
 
 // The firmware comes from the tablet's own firmware partition ("modem:", read in place). The UFS driver may not be up when this thread
 // starts: a few tries with growing pauses (about two minutes in all), not a poll.
+#ifdef PIPA_DSP_SLPI
+char gPath[200] = PIPA_DSP_FILE;        // kern.pipa_slpi "start PATH MS" tries again with another image or a longer wait
+uint32_t gReadyMs = 5000;
+volatile uint32_t gStartAsked;
+#else
+constexpr const char *gPath = PIPA_DSP_FILE;
+constexpr uint32_t gReadyMs = 5000;
+#endif
 int openFirmware(Image &adsp) {
     static const uint32_t pauses[] = {1, 2, 4, 8, 16, 30, 30, 30};
     for (unsigned i = 0;; ++i) {
-        const int rc = openImage(adsp, "modem:adsp");
+        const int rc = openImage(adsp, gPath);
         if (!rc || (rc != ENOENT && rc != ENXIO && rc != EIO) || i == sizeof pauses / sizeof pauses[0]) return rc;
         release(adsp);
         IOSleep(pauses[i] * 1000);
@@ -509,8 +553,15 @@ int openFirmware(Image &adsp) {
 
 void shutdownDsp() {scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasAdsp, 0, 0);}
 
+bool startOwned(Image &adsp);
 bool start() {
-    Image &adsp = gAdspImage;
+    const bool ok = startOwned(gAdspImage);
+    // Normally the processor takes over its rails right after "ready"; a late handover drops the vote from the event loop.
+    if (ok) waitUntil(1000, [] {return gHandedOver;});
+    give();
+    return ok;
+}
+bool startOwned(Image &adsp) {
     int rc = openFirmware(adsp);
     if (rc) {fail(StFirmware, rc); release(adsp); return false;}
     native_adsp_stats[7] = (int32_t)(adsp.size >> 10);
@@ -526,12 +577,13 @@ bool start() {
     kickSmp2p();
     stage(StDoorbells);
 
+    take();
     qcom_qmp_init(&gQmp, reinterpret_cast<volatile uint32_t *>(gAoss.va), 0x400, kickAop, nullptr);
     for (int phase = 0; phase < 4 && qcom_qmp_step(&gQmp) > 0 && gQmp.state != QcomQmpOpen; ++phase)
         waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen || gQmp.state < 0;});
     native_adsp_stats[5] = (native_adsp_stats[5] & ~0xff) | (gQmp.state & 0xff);
     if (gQmp.state != QcomQmpOpen) {fail(StLoadState, gQmp.state); release(adsp); return false;}
-    qcom_qmp_send(&gQmp, "{class: image, res: load_state, name: adsp, val: on}");
+    qcom_qmp_send(&gQmp, "{class: image, res: load_state, name: " PIPA_DSP_NAME ", val: on}");
     if (!waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;})) {
         qcom_qmp_abandon(&gQmp);
         fail(StLoadState, -60); release(adsp); return false;
@@ -558,7 +610,8 @@ bool start() {
         fail(StStarted, -3); shutdownDsp(); vote(0, 0); release(adsp); return false;
     }
     stage(StStarted);
-    const bool ready = waitUntil(5000, [] {return (gSlave & (kReady | kFatal)) != 0;});
+    gSlave = 0; gHandedOver = false;
+    const bool ready = waitUntil(gReadyMs, [] {return (gSlave & (kReady | kFatal)) != 0;});
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
     native_adsp_stats[8] = (int32_t)(ns / 1000000);
@@ -591,9 +644,12 @@ bool startGlink() {
 }
 
 void adspThread(void *, wait_result_t) {
-    thread_set_thread_name(current_thread(), "adsp");
+    thread_set_thread_name(current_thread(), PIPA_DSP_NAME);
     unsigned mode = 0;
-    PE_parse_boot_argn("adsp", &mode, sizeof mode);
+    PE_parse_boot_argn(PIPA_DSP_ARG, &mode, sizeof mode);
+#ifdef PIPA_DSP_SLPI
+    mode = 2;   // the thread only exists once a client opened the device
+#endif
     if (!mapWindow(gSmemW, kSmem, kSmemSize) || !mapWindow(gMutex, kMutex, 0x1000) || !mapWindow(gIpcc, kIpcc, 0x1000) ||
         !mapWindow(gAoss, kAoss, 0x1000) || !mapWindow(gRsc, kRscDrv, 0x10000)) {
         fail(StMapped, -12);
@@ -604,7 +660,17 @@ void adspThread(void *, wait_result_t) {
     stage(StMapped);
     survey();
     stage(StSurveyed);
+#ifdef PIPA_DSP_SLPI
+    while (!start()) {
+        while (!__atomic_exchange_n(&gStartAsked, 0, __ATOMIC_ACQ_REL)) IOSleep(200);
+        gP2p = {};
+        native_adsp_text[0] = 0;
+        survey();
+    }
+    if (!startGlink()) return;
+#else
     if (mode < 2 || !start() || !startGlink()) return;
+#endif
     // From here on the thread only answers doorbells and client sends; with nothing pending it sleeps without a deadline, except while
     // a send waits for an intent or FIFO room (then it looks again every second).
     for (;;) {
@@ -655,7 +721,8 @@ extern "C" int pipa_adsp_send(PipaAdspChannel *c, const void *data, uint32_t len
 
 extern "C" void pipa_adsp_probe(void) {
     unsigned mode = 0;
-    if (!PE_parse_boot_argn("adsp", &mode, sizeof mode) || !mode || native_adsp_stats[0]) return;
+    if (!PE_parse_boot_argn(PIPA_DSP_ARG, &mode, sizeof mode) || !mode || native_adsp_stats[0]) return;
+    pipa_dsp_shared_init();
     gClientLock = IOLockAlloc();
     thread_t thread = nullptr;
     if (!gClientLock || kernel_thread_start(adspThread, nullptr, &thread) != KERN_SUCCESS) {fail(StMapped, -7); return;}
@@ -665,5 +732,157 @@ extern "C" void pipa_adsp_probe(void) {
 // The client lock exists once the probe ran with the DSP wanted; channels may be registered from then on.
 extern "C" int pipa_adsp_running_requested(void) {
     unsigned mode = 0;
-    return PE_parse_boot_argn("adsp", &mode, sizeof mode) && mode >= 2 && gClientLock ? (int)mode : 0;
+    return PE_parse_boot_argn(PIPA_DSP_ARG, &mode, sizeof mode) && mode >= 2 && gClientLock ? (int)mode : 0;
 }
+
+#ifndef PIPA_DSP_SLPI
+// ---- the shared part, once ----
+namespace {
+IOLock *gShared, *gSmemSoft;
+const PipaDspPort *volatile gPort[2];
+volatile uint32_t gPortClient[2];
+volatile int gMailOwner = -1;
+uint32_t gWant;
+bool gLines;
+Window gIpccShared, gRscShared;
+QcomRscLayout gRscSharedLayout;
+
+void sharedIpcc(void *) {
+    for (unsigned n = 0; n < 32; ++n) {
+        const uint32_t id = rd(gIpccShared, QCOM_IPCC_RECV_ID);
+        if (id == QCOM_IPCC_NONE) break;
+        wr(gIpccShared, QCOM_IPCC_RECV_CLEAR, id);
+        if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP)) {
+            const int owner = __atomic_load_n(&gMailOwner, __ATOMIC_ACQUIRE);
+            if (owner >= 0 && gPort[owner]) gPort[owner]->aop();
+            continue;
+        }
+        for (unsigned i = 0; i < 2; ++i) {
+            const PipaDspPort *port = __atomic_load_n(&gPort[i], __ATOMIC_ACQUIRE);
+            if (port && id >> 16 == gPortClient[i]) port->doorbell(id & 0xffff);
+        }
+    }
+}
+void sharedRsc(void *) {
+    const uint32_t status = rd(gRscShared, kRscTcs + gRscSharedLayout.irq_status) & 1u << 1;
+    if (!status) return;
+    wr(gRscShared, kRscTcs + gRscSharedLayout.irq_clear, status);
+    const int owner = __atomic_load_n(&gMailOwner, __ATOMIC_ACQUIRE);
+    if (owner >= 0 && gPort[owner]) gPort[owner]->rsc();
+}
+}  // namespace
+extern "C" void pipa_dsp_shared_init(void) {
+    static volatile uint32_t state;     // 0 nobody, 1 being made, 2 there: the two probes run on different threads
+    uint32_t none = 0;
+    if (__atomic_compare_exchange_n(&state, &none, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        gShared = IOLockAlloc();
+        gSmemSoft = IOLockAlloc();
+        __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
+    }
+    while (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2) IOSleep(1);
+}
+extern "C" int pipa_dsp_attach(unsigned who, uint32_t client, const PipaDspPort *port) {
+    if (!armcpu_spi_attach || !gShared) return -19;
+    int rc = 0;
+    IOLockLock(gShared);
+    gPortClient[who] = client;
+    __atomic_store_n(&gPort[who], port, __ATOMIC_RELEASE);
+    if (!gLines) {
+        if (!mapWindow(gIpccShared, kIpcc, 0x1000) || !mapWindow(gRscShared, kRscDrv, 0x10000)) rc = -12;
+        if (!rc) gRscSharedLayout = qcom_rsc_layout(rd(gRscShared, 0));
+        for (unsigned tries = 0; !rc; ++tries) {  // the GIC driver may not have started yet (as ButtonProbe found)
+            rc = armcpu_spi_attach(32 + kSpiIpcc, false, sharedIpcc, nullptr, nullptr, nullptr);
+            if (!rc || rc != kIOReturnNotReady || tries == 240) break;
+            rc = 0;
+            IOSleep(250);
+        }
+        if (!rc) {
+            // Without this line a vote waits out its 100 ms and looks at the status itself.
+            const int rsc = armcpu_spi_attach(32 + kSpiRsc, false, sharedRsc, nullptr, nullptr, nullptr);
+            if (rsc) IOLog("PipaDsp: RSC line %d\n", rsc);
+            gLines = true;
+        }
+    }
+    if (rc) __atomic_store_n(&gPort[who], nullptr, __ATOMIC_RELEASE);
+    IOLockUnlock(gShared);
+    return rc;
+}
+extern "C" void pipa_dsp_take(unsigned who) {
+    IOLockLock(gShared);
+    while (gMailOwner >= 0) IOLockSleep(gShared, (void *)&gMailOwner, THREAD_UNINT);
+    __atomic_store_n(&gMailOwner, (int)who, __ATOMIC_RELEASE);
+    IOLockUnlock(gShared);
+}
+extern "C" void pipa_dsp_give(unsigned who) {
+    IOLockLock(gShared);
+    if (gMailOwner == (int)who) __atomic_store_n(&gMailOwner, -1, __ATOMIC_RELEASE);
+    IOLockWakeup(gShared, (void *)&gMailOwner, false);
+    IOLockUnlock(gShared);
+}
+extern "C" int pipa_dsp_rails(unsigned who, int want) {
+    IOLockLock(gShared);
+    gWant = want ? gWant | 1u << who : gWant & ~(1u << who);
+    const int any = gWant != 0;
+    IOLockUnlock(gShared);
+    return any;
+}
+extern "C" void pipa_dsp_smem_lock(void) {IOLockLock(gSmemSoft);}
+extern "C" void pipa_dsp_smem_unlock(void) {IOLockUnlock(gSmemSoft);}
+#endif
+
+#ifndef PipaAdspChannel   // PipaSlpi.cpp includes this file a second time: one copy of the reader
+// kern.pipa_soc_sleep: how often and how long the chip and each processor in it have slept, read only. The chip's three states
+// (aosd: XO shut down, cxsd: CX collapsed, ddr: in self-refresh) come from the AOP's records at 0x0c3f0048 (Linux qcom_stats,
+// "qcom,rpmh-stats"); each processor writes its own record into SMEM. Times are in 19.2 MHz ticks.
+namespace {
+int sleepRecord(char *out, unsigned size, const char *name, const volatile uint8_t *at) {
+    auto word = [&](unsigned o) {return *reinterpret_cast<const volatile uint32_t *>(at + o);};
+    auto pair = [&](unsigned o) {return uint64_t(word(o)) | uint64_t(word(o + 4)) << 32;};
+    const uint64_t entered = pair(8), exited = pair(16), total = pair(24);
+    return snprintf(out, size, "%-8s count %u total_ms %llu entered %llu exited %llu%s\n", name, word(4),
+                    (unsigned long long)(total / 19200), (unsigned long long)entered, (unsigned long long)exited,
+                    entered > exited ? " asleep-now" : "");
+}
+}
+extern "C" int pipa_soc_sleep_text(char *out, unsigned size) {
+    unsigned n = 0;
+    auto add = [&](int k) {if (k > 0) n = n + unsigned(k) < size ? n + unsigned(k) : size - 1;};
+    add(snprintf(out, size, "now %llu\n", (unsigned long long)mach_absolute_time()));
+    Window stats = {};
+    if (mapWindow(stats, 0x0c3f0000, 0x1000)) {
+        // Raw words for checking the table: 0x00-0x3c (the offset registers of the downstream rpm-stats and ddr-stats nodes sit at
+        // 0x04 and 0x1c) and 0x40-0xa8 (the records).
+        add(snprintf(out + n, size - n, "raw c3f0000:"));
+        for (unsigned i = 0; i < 0x2c; ++i) add(snprintf(out + n, size - n, "%s%08x", i % 8 ? " " : "\n  ", rd(stats, 4 * i)));
+        add(snprintf(out + n, size - n, "\n"));
+        const uint32_t viaOffset = rd(stats, 0x04);
+        Window base = {};
+        if (viaOffset && viaOffset < 0xf00 && !(viaOffset & 3) && mapWindow(base, 0x0c300000, 0x1000)) {
+            add(snprintf(out + n, size - n, "raw c300000+%x:", viaOffset));
+            for (unsigned i = 0; i < 0x20; ++i) add(snprintf(out + n, size - n, "%s%08x", i % 8 ? " " : "\n  ", rd(base, viaOffset + 4 * i)));
+            add(snprintf(out + n, size - n, "\n"));
+            unmap(base);
+        }
+        for (unsigned i = 0; i < 3; ++i) {
+            const uint32_t type = rd(stats, 0x48 + 32 * i);
+            char name[5] = {char(type), char(type >> 8), char(type >> 16), char(type >> 24), 0};
+            add(sleepRecord(out + n, size - n, name, stats.va + 0x48 + 32 * i));
+        }
+        unmap(stats);
+    }
+    if (!gSmem.base) {add(snprintf(out + n, size - n, "no smem\n")); return int(n);}
+    static const struct {const char *name; uint16_t item, pid;} who[] = {{"modem", 605, 1}, {"adsp", 606, 2}, {"cdsp", 607, 5},
+        {"slpi", 608, 3}, {"gpu", 609, 0}, {"display", 610, 0}, {"apss", 631, 0xfffe}};
+    for (const auto &w : who) {
+        QcomSmemPartition part;
+        uint32_t at = 0, bytes = 0;
+        bool found = w.pid != 0xfffe && w.pid && !qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, w.pid, &part) &&
+                     !qcom_smem_find(&gSmem, &part, w.item, &at, &bytes);
+        if (!found) found = !qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &part) &&
+                            !qcom_smem_find(&gSmem, &part, w.item, &at, &bytes);
+        if (found && bytes >= 32) add(sleepRecord(out + n, size - n, w.name, gSmem.base + at));
+        else add(snprintf(out + n, size - n, "%-8s no record\n", w.name));
+    }
+    return int(n);
+}
+#endif

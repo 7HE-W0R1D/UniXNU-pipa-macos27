@@ -30,6 +30,7 @@
 #include <pexpert/pexpert.h>
 #include "AudioBoard.h"
 #include "PipaAudio.h"
+#include "PipaSlpi.h"
 #include "PipaAdsp.h"
 #include "PipaApr.h"
 #include "PipaSound.h"
@@ -275,7 +276,7 @@ int configureAmpLocked(unsigned idx) {
 
     if (&pipa_audio_acf_fw != nullptr && &pipa_audio_acf_size != nullptr && pipa_audio_acf_size >= AW_ACF_HDR_SIZE) {
         struct aw_acf_dde_summary dde = {};
-        if (aw_acf_find_reg_dde(pipa_audio_acf_fw, pipa_audio_acf_size, d.index, AW_ACF_PROFILE_MUSIC, &dde) == 0) {
+        if (aw_acf_find_reg_dde(pipa_audio_acf_fw, pipa_audio_acf_size, d.channel, AW_ACF_PROFILE_MUSIC, &dde) == 0) {
             const uint8_t *regTable = pipa_audio_acf_fw + dde.data_offset + AW_ACF_BIN_HDR_SIZE;
             for (uint32_t r = 0; r < dde.reg_count; ++r) {
                 uint16_t addr = aud_le16(regTable + r * 4u);
@@ -299,8 +300,8 @@ int configureAmpLocked(unsigned idx) {
             uint16_t val = kFallbackRegs[i].val;
             if (kFallbackRegs[i].reg == AW_REG_SYSCTRL2) {
                 val = safeVol;
-            } else if (kFallbackRegs[i].reg >= AW_REG_I2SCTRL1 && kFallbackRegs[i].reg <= AW_REG_I2SCTRL3 && d.index < 4u) {
-                val = kAwStockI2sCtrl[d.index][kFallbackRegs[i].reg - AW_REG_I2SCTRL1];
+            } else if (kFallbackRegs[i].reg >= AW_REG_I2SCTRL1 && kFallbackRegs[i].reg <= AW_REG_I2SCTRL3 && d.channel < 4u) {
+                val = kAwStockI2sCtrl[d.channel][kFallbackRegs[i].reg - AW_REG_I2SCTRL1];
             }
             int rc = awWriteReg16Locked(d, kFallbackRegs[i].reg, val);
             if (rc) return rc;
@@ -638,6 +639,7 @@ extern "C" void pipa_audio_probe(void) {
 
     // The audio DSP (adsp=1 survey, adsp=2 start) does not depend on the amplifier stages below.
     pipa_adsp_probe();
+    pipa_slpi_dev_start();
     const int dsp = pipa_adsp_running_requested();
     if (dsp) pipa_apr_start();
     if (dsp >= 3) (void)pipa_sound_start();
@@ -656,6 +658,9 @@ static uint32_t gAmpSteps;      // attenuation while armed; 0: the amplifiers do
 enum { kAmpIdle, kAmpLocking, kAmpOn };
 static uint32_t gAmpPhase;
 static uint64_t gAmpSince, gAmpPolled;
+static uint32_t gAmpBad;        // bad readings in a row while the output is on
+static uint32_t gAmpRetries;    // tries to switch on again after a lost clock, this playback
+static uint32_t gAmpTestBad;    // "amp drop N": treat the next N readings as bad, to exercise the recovery
 static int amplifiersLocked(const char *what, uint16_t clear, uint16_t set, int steps) {
     int error = 0;
     for (unsigned i = 0; i < AUD_AMP_COUNT; ++i) {
@@ -692,7 +697,7 @@ static int amplifiersCheck(void) {
         const struct aud_amp_desc &d = kPipaAmps[i];
         struct aw_acf_dde_summary dde = {};
         if (!gAud.amps[i].configured) {IOLog("PipaAudio: amp check %s: not set up\n", d.label); ++bad; continue;}
-        if (!gAud.amps[i].acfLoaded || aw_acf_find_reg_dde(pipa_audio_acf_fw, pipa_audio_acf_size, d.index, AW_ACF_PROFILE_MUSIC, &dde)) continue;
+        if (!gAud.amps[i].acfLoaded || aw_acf_find_reg_dde(pipa_audio_acf_fw, pipa_audio_acf_size, d.channel, AW_ACF_PROFILE_MUSIC, &dde)) continue;
         const uint8_t *table = pipa_audio_acf_fw + dde.data_offset + AW_ACF_BIN_HDR_SIZE;
         unsigned differ = 0, read = 0;
         for (uint32_t r = 0; r < dde.reg_count; ++r) {
@@ -730,6 +735,7 @@ extern "C" int pipa_audio_amps(const char *verb, uint32_t steps) {
     else if (!strncmp(verb, "status", 6)) rc = amplifiersLocked("status", 0, 0, -1);
     else if (!strncmp(verb, "off", 3)) {gAmpSteps = 0; gAmpPhase = kAmpIdle; rc = amplifiersLocked("off", 0, kAmpOff, AW_VOL_MUTE_STEPS);}
     else if (!strncmp(verb, "clock", 5)) {gAmpSteps = 0; gAmpPhase = kAmpIdle; rc = amplifiersLocked("clock", AW_SYSCTRL_PWDN, AW_SYSCTRL_HMUTE | AW_SYSCTRL_AMPPD, AW_VOL_MUTE_STEPS);}
+    else if (!strncmp(verb, "drop", 4)) {gAmpTestBad = steps ? steps : 1; rc = 0;}
     else if (!strncmp(verb, "on", 2) && steps >= AW_VOL_SAFE_CAP_STEPS && steps <= AW_VOL_MUTE_STEPS) {
         gAmpSteps = steps;      // takes effect when the line starts (pipa_audio_line)
         rc = 0;
@@ -737,46 +743,79 @@ extern "C" int pipa_audio_amps(const char *verb, uint32_t steps) {
     IOLockUnlock(gAud.lock);
     return rc > 0 ? rc : rc ? EIO : 0;
 }
-// From PipaSound: after the line's clock started, and before it stops. Does nothing until "amp on".
-// Two of the four amplifiers lock only 0.6 to 1.9 s after the line starts (perf46), so the output is not switched on here:
-// the amplifiers are powered with the output off, and the poll switches it on once all four have locked. No lock in 3 s: all off.
-static void amplifiersShut(const char *why) {
+// pipa_audio_line is from PipaSound: after the line's clock started, and before it stops. Does nothing until "amp on".
+// Two of the four amplifiers lock only 0.6 to 1.9 s after the line starts (perf46), so the output is not switched on there:
+// the amplifiers are powered with the output off, and the poll switches it on once all four have locked.
+// keepArmed: the next playback switches them on again (a lost clock is not a fault).
+static void amplifiersShut(const char *why, bool keepArmed = false) {
     gAmpPhase = kAmpIdle;
-    gAmpSteps = 0;              // not again until the next "amp on"
+    if (!keepArmed) gAmpSteps = 0;   // a fault: not again until the next "amp on"
     IOLog("PipaAudio: amplifiers off: %s\n", why);
     (void)amplifiersLocked("off", 0, kAmpOff, AW_VOL_MUTE_STEPS);
+}
+// Powers the amplifiers with the output off; the poll switches it on once all four have locked.
+static void amplifiersArm(void) {
+    const int rc = amplifiersLocked("clock", AW_SYSCTRL_PWDN, AW_SYSCTRL_HMUTE | AW_SYSCTRL_AMPPD, (int)gAmpSteps);
+    if (rc && rc != -41) amplifiersShut("no answer", true);
+    else {gAmpPhase = kAmpLocking; gAmpSince = gAmpPolled = 0; gAmpBad = 0;}
+}
+// The clock was lost or never came: try again at the same volume, at most three times in one playback.
+static void amplifiersRetry(const char *why) {
+    amplifiersShut(why, true);
+    if (gAmpSteps && gAmpRetries < 3) {
+        ++gAmpRetries;
+        IOLog("PipaAudio: amplifiers: switching on again, try %u of 3\n", gAmpRetries);
+        amplifiersArm();
+    }
 }
 extern "C" void pipa_audio_line(int running) {
     if (!gAud.lock || !gAud.hwReady) return;
     IOLockLock(gAud.lock);
-    if (gAmpSteps && running) {
-        const int rc = amplifiersLocked("clock", AW_SYSCTRL_PWDN, AW_SYSCTRL_HMUTE | AW_SYSCTRL_AMPPD, (int)gAmpSteps);
-        if (rc && rc != -41) amplifiersShut("no answer");
-        else {gAmpPhase = kAmpLocking; gAmpSince = gAmpPolled = 0;}
-    } else if (gAmpSteps) {gAmpPhase = kAmpIdle; (void)amplifiersLocked("off", 0, kAmpOff, AW_VOL_MUTE_STEPS);}
+    if (gAmpSteps && running) {gAmpRetries = gAmpTestBad = 0; amplifiersArm();}
+    else if (gAmpSteps) {gAmpPhase = kAmpIdle; (void)amplifiersLocked("off", 0, kAmpOff, AW_VOL_MUTE_STEPS);}
     IOLockUnlock(gAud.lock);
 }
 extern "C" void pipa_audio_line_poll(uint64_t now) {
-    if (!gAud.lock || !gAud.hwReady || !gAmpPhase || now - gAmpPolled < (gAmpPhase == kAmpOn ? 500u : 50u)) return;
+    if (!gAud.lock || !gAud.hwReady || !gAmpPhase || now - gAmpPolled < (gAmpPhase == kAmpOn && !gAmpBad ? 500u : 50u)) return;
     IOLockLock(gAud.lock);
     gAmpPolled = now;
     if (!gAmpSince) gAmpSince = now;
     unsigned locked = 0;
     bool fault = false;
+    uint16_t status[AUD_AMP_COUNT] = {};
+    int readRc[AUD_AMP_COUNT] = {};
     for (unsigned i = 0; gAmpPhase && i < AUD_AMP_COUNT; ++i) {
-        uint16_t st = 0;
-        if (!gAud.amps[i].configured || awReadReg16Locked(kPipaAmps[i], AW_REG_SYSST, &st)) continue;
-        if ((st & AW_SYSST_PLL_CHECK) == AW_SYSST_PLL_CHECK) ++locked;
-        if (st & (AW_SYSST_OTHS | AW_SYSST_OCDS | AW_SYSST_BSTOCS)) fault = true;
+        readRc[i] = gAud.amps[i].configured ? awReadReg16Locked(kPipaAmps[i], AW_REG_SYSST, &status[i]) : -99;
+        if (readRc[i]) continue;
+        if ((status[i] & AW_SYSST_PLL_CHECK) == AW_SYSST_PLL_CHECK) ++locked;
+        if (status[i] & (AW_SYSST_OTHS | AW_SYSST_OCDS | AW_SYSST_BSTOCS)) fault = true;
+    }
+    if (gAmpPhase == kAmpOn && gAmpTestBad) {--gAmpTestBad; locked = 0;}
+    const bool late = gAmpPhase == kAmpLocking && locked != AUD_AMP_COUNT && now - gAmpSince > 3000;
+    // What each amplifier that is not right answered, and its latched events (SYSINT, cleared by reading).
+    if (gAmpPhase && (fault || late || (gAmpPhase == kAmpOn && locked != AUD_AMP_COUNT))) {
+        IOLog("PipaAudio: bad reading %u: %u of %u locked%s\n", gAmpBad + 1, locked, (unsigned)AUD_AMP_COUNT, fault ? ", fault" : "");
+        for (unsigned i = 0; i < AUD_AMP_COUNT; ++i) {
+            if (!readRc[i] && (status[i] & AW_SYSST_PLL_CHECK) == AW_SYSST_PLL_CHECK &&
+                !(status[i] & (AW_SYSST_OTHS | AW_SYSST_OCDS | AW_SYSST_BSTOCS))) continue;
+            uint16_t events = 0;
+            const int rc = gAud.amps[i].configured ? awReadReg16Locked(kPipaAmps[i], AW_REG_SYSINT, &events) : -99;
+            IOLog("PipaAudio: %s read=%d sysst=%04x sysint=%04x rc=%d\n", kPipaAmps[i].label, readRc[i], status[i], events, rc);
+        }
     }
     if (!gAmpPhase) {}
     else if (fault) amplifiersShut("fault");
-    else if (gAmpPhase == kAmpOn) {if (locked != AUD_AMP_COUNT) amplifiersShut("lost the clock");}
-    else if (locked == AUD_AMP_COUNT) {
+    else if (gAmpPhase == kAmpOn) {
+        // One bad reading is not a lost clock (the bus read itself can fail): three in a row, 50 ms or more apart.
+        if (locked == AUD_AMP_COUNT) {
+            if (gAmpBad) IOLog("PipaAudio: good again after %u bad reading(s)\n", gAmpBad);
+            gAmpBad = 0;
+        } else if (++gAmpBad >= 3) amplifiersRetry("lost the clock");
+    } else if (locked == AUD_AMP_COUNT) {
         gAmpPhase = kAmpOn;
         IOLog("PipaAudio: all locked %llu ms after the first look\n", now - gAmpSince);
         if (amplifiersLocked("on", kAmpOff, 0, (int)gAmpSteps)) amplifiersShut("switching on failed");
-    } else if (now - gAmpSince > 3000) amplifiersShut("no lock in 3 s");
+    } else if (late) amplifiersRetry("no lock in 3 s");
     IOLockUnlock(gAud.lock);
 }
 

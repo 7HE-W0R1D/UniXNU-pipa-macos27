@@ -9,7 +9,9 @@
 extern "C" {
 #endif
 
+#ifndef PIPA_ADSP_MAX_MESSAGE
 #define PIPA_ADSP_MAX_MESSAGE 560u
+#endif
 
 typedef struct PipaAdspChannel PipaAdspChannel;
 typedef struct {
